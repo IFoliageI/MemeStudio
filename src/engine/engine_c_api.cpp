@@ -39,7 +39,8 @@ Json buildQueueSummaryJson(const meme::core::StudioSession& s) {
             {"width", item.width},
             {"height", item.height},
             {"frames", item.frameCount},
-            {"animated", item.animated}
+            {"animated", item.animated},
+            {"role_prompt", item.rolePrompt}
         });
     }
     return Json{
@@ -195,6 +196,26 @@ MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_step_source_index(
             throw meme::Error("源素材队列为空");
         }
         writeEngineBuf(out_entry_json, buildQueueSummaryJson(*session->impl).dump());
+        return 0;
+    } catch (const std::exception& e) {
+        writeEngineBuf(out_err_utf8, e.what());
+        return -1;
+    }
+}
+
+MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_set_source_role_prompt(
+    MemeEngineSession* session,
+    size_t zero_based_index,
+    const char* role_prompt_utf8,
+    MemeEngineBuffer* out_summary_json,
+    MemeEngineBuffer* out_err_utf8) {
+    if (!session) return -1;
+    try {
+        std::string role = role_prompt_utf8 ? std::string(role_prompt_utf8) : std::string();
+        if (!session->impl->setSourceRolePrompt(zero_based_index, std::move(role))) {
+            throw meme::Error("源素材索引超出队列范围");
+        }
+        writeEngineBuf(out_summary_json, buildQueueSummaryJson(*session->impl).dump());
         return 0;
     } catch (const std::exception& e) {
         writeEngineBuf(out_err_utf8, e.what());

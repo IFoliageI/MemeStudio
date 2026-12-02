@@ -416,4 +416,176 @@ std::vector<fs::path> runCharacterReplaceJob(
     return outputPaths;
 }
 
+std::vector<fs::path> runMultiSourceComposeJob(
+    const MultiSourceComposeTaskConfig& job,
+    net::OpenAiImageClient& apiClient,
+    const PluginHost* plugins,
+    net::CancelToken& cancel,
+    const ReplaceProgressFn& onProgress) {
+    cancel.verify();
+    if (job.sources.size() < 2) {
+        throw Error("多图共同参考生成需要至少 2 张输入图片");
+    }
+    if (job.stylePaths.size() > 8) {
+        throw Error("最多支持 8 张附加画风参考图");
+    }
+
+    std::vector<fs::path> allInputs;
+    allInputs.reserve(job.sources.size() + 1 + job.stylePaths.size());
+    for (const auto& s : job.sources) {
+        if (s.path.empty() || !fs::is_regular_file(s.path)) {
+            throw Error("输入参考图不存在：" + base::wideToUtf8(s.path.wstring()));
+        }
+        allInputs.push_back(s.path);
+    }
+    const bool hasChar = !job.characterPath.empty();
+    if (hasChar) {
+        if (!fs::is_regular_file(job.characterPath)) {
+            throw Error("人物参考图文件不存在");
+        }
+        job.characterCrop.validate("人物参考图裁剪框");
+        allInputs.push_back(job.characterPath);
+    }
+    for (const auto& sp : job.stylePaths) {
+        if (sp.empty() || !fs::is_regular_file(sp)) {
+            throw Error("附加画风参考图不存在：" + base::wideToUtf8(sp.wstring()));
+        }
+        allInputs.push_back(sp);
+    }
+
+    fs::path resolvedBase = job.outputPath;
+    if (resolvedBase.empty() || !resolvedBase.has_filename()) {
+        throw Error("请指定结果保存文件路径");
+    }
+    std::wstring ext = resolvedBase.extension().wstring();
+    for (auto& ch : ext) ch = static_cast<wchar_t>(std::towlower(ch));
+    if (ext != L".png") {
+        throw Error("多图共同参考生成的输出文件扩展名必须为 .png");
+    }
+
+    std::vector<fs::path> outputPaths = resolveCopyOutputPaths(resolvedBase, job.copyCount);
+    for (const auto& outPath : outputPaths) {
+        for (const auto& inPath : allInputs) {
+            if (base::isSameFilePath(outPath, inPath)) {
+                throw Error("输出文件路径不能覆盖输入原图或参考图");
+            }
+        }
+    }
+
+    if (onProgress) {
+        onProgress(ReplaceProgress{
+            0, job.copyCount, 0, job.copyCount, -1, -1,
+            "正在读取 " + std::to_string(job.sources.size()) + " 张共同参考输入图…", nullptr});
+    }
+
+    std::vector<media::Frame> preparedInputs;
+    preparedInputs.reserve(job.sources.size() + (hasChar ? 1 : 0) + job.stylePaths.size());
+    std::vector<std::string> sourceRoles;
+    sourceRoles.reserve(job.sources.size());
+
+    for (const auto& s : job.sources) {
+        cancel.verify();
+        preparedInputs.push_back(media::Frame{media::limitImageEdge(media::decodeFirstFrame(s.path), 2048), 100});
+        sourceRoles.push_back(s.rolePrompt);
+    }
+    if (hasChar) {
+        media::Image croppedIdentity = media::limitImageEdge(
+            media::cropImage(media::decodeFirstFrame(job.characterPath), job.characterCrop), 2048);
+        preparedInputs.push_back(media::Frame{std::move(croppedIdentity), 100});
+    }
+    for (const auto& sp : job.stylePaths) {
+        preparedInputs.push_back(media::Frame{media::limitImageEdge(media::decodeFirstFrame(sp), 2048), 100});
+    }
+
+    if (plugins) {
+        nlohmann::json refCtx{{"role", "multi_source_inputs"}, {"count", job.sources.size()}};
+        plugins->processFramesBatch("input", refCtx, preparedInputs, cancel);
+    }
+
+    std::vector<net::UploadPart> uploads;
+    uploads.reserve(preparedInputs.size());
+    size_t idx = 0;
+    for (size_t i = 0; i < job.sources.size(); ++i, ++idx) {
+        uploads.push_back(net::UploadPart{"source_" + std::to_string(i + 1), media::encodePng(preparedInputs[idx].image)});
+    }
+    if (hasChar) {
+        uploads.push_back(net::UploadPart{"identity", media::encodePng(preparedInputs[idx].image)});
+        ++idx;
+    }
+    for (size_t i = 0; i < job.stylePaths.size(); ++i, ++idx) {
+        uploads.push_back(net::UploadPart{"style", media::encodePng(preparedInputs[idx].image)});
+    }
+
+    MultiSourcePromptSpec pSpec;
+    pSpec.sourceRoles = sourceRoles;
+    pSpec.hasCharacterRef = hasChar;
+    pSpec.styleCount = job.stylePaths.size();
+    pSpec.preserveText = job.preserveText;
+    pSpec.userInstruction = job.instruction;
+    std::string basePrompt = buildMultiSourceComposePrompt(pSpec);
+
+    for (int copyIdx = 0; copyIdx < job.copyCount; ++copyIdx) {
+        cancel.verify();
+        const fs::path& destOut = outputPaths[static_cast<size_t>(copyIdx)];
+        std::string promptText = basePrompt;
+
+        if (plugins) {
+            nlohmann::json hookCtx{
+                {"mode", "multi_source_compose"},
+                {"source_count", job.sources.size()},
+                {"output", base::wideToUtf8(destOut.wstring())},
+                {"copy_index", copyIdx},
+                {"instruction", job.instruction}
+            };
+            promptText = plugins->transformPrompt(hookCtx, std::move(promptText));
+        }
+
+        if (onProgress) {
+            onProgress(ReplaceProgress{
+                copyIdx, job.copyCount, copyIdx, job.copyCount, 0, -1,
+                "正在基于 " + std::to_string(job.sources.size()) + " 张输入图共同参考生成图像（第 " +
+                std::to_string(copyIdx + 1) + "/" + std::to_string(job.copyCount) + " 份）…", nullptr});
+        }
+
+        media::Image result = apiClient.editImage(
+            job.provider,
+            promptText,
+            uploads,
+            cancel,
+            [&](const media::Image& partialImg, int partialIdx) {
+                cancel.verify();
+                if (onProgress) {
+                    onProgress(ReplaceProgress{
+                        copyIdx, job.copyCount, copyIdx, job.copyCount, 0, partialIdx,
+                        "收到流式局部预览 " + std::to_string(partialIdx + 1),
+                        std::make_shared<media::Image>(media::limitImageEdge(partialImg, 1024))
+                    });
+                }
+            });
+
+        cancel.verify();
+        std::vector<media::Frame> outFrames{media::Frame{std::move(result), 100}};
+        if (plugins) {
+            nlohmann::json outCtx{
+                {"mode", "multi_source_compose"},
+                {"output", base::wideToUtf8(destOut.wstring())},
+                {"animated", false}
+            };
+            plugins->processFramesBatch("output", outCtx, outFrames, cancel);
+        }
+
+        cancel.verify();
+        media::savePngFile(destOut, outFrames.front().image);
+        if (onProgress) {
+            onProgress(ReplaceProgress{
+                copyIdx + 1, job.copyCount, copyIdx, job.copyCount, 0, -1,
+                "多图共同参考图像生成完成",
+                std::make_shared<media::Image>(media::limitImageEdge(outFrames.front().image, 1024))
+            });
+        }
+    }
+
+    return outputPaths;
+}
+
 } // namespace meme::core

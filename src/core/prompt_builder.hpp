@@ -36,11 +36,20 @@ struct RetouchPromptSpec {
     std::string_view userInstruction;
 };
 
+struct MultiSourcePromptSpec {
+    std::span<const std::string> sourceRoles; // 1:1 with uploaded source images; empty entry means general visual reference
+    bool hasCharacterRef = false;
+    size_t styleCount = 0;
+    bool preserveText = true;
+    std::string_view userInstruction;
+};
+
 // Computes bidirectional midpoint keyframe generation order [0, N-1, mid, ...]
 // so every interpolated interior frame has temporal context from both sides.
 std::vector<int> computeMidpointFrameSchedule(int totalFrames, bool enableConsistency);
 
 std::string buildCharacterReplacePrompt(const ReplacePromptSpec& spec);
+std::string buildMultiSourceComposePrompt(const MultiSourcePromptSpec& spec);
 std::string buildPromptDrawPrompt(std::string_view userPrompt, size_t styleCount);
 std::string buildImageRetouchPrompt(const RetouchPromptSpec& spec);
 

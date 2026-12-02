@@ -26,10 +26,34 @@ struct ReplaceProgress {
 
 using ReplaceProgressFn = std::function<void(const ReplaceProgress&)>;
 
+struct MultiSourceInputItem {
+    fs::path path;
+    std::string rolePrompt;
+};
+
+struct MultiSourceComposeTaskConfig {
+    net::ProviderConfig provider;
+    std::vector<MultiSourceInputItem> sources;
+    fs::path characterPath; // Optional when multiple input images already carry character/scene roles
+    media::NormalizedRect characterCrop;
+    std::vector<fs::path> stylePaths;
+    fs::path outputPath;
+    std::string instruction;
+    int copyCount = 1;
+    bool preserveText = true;
+};
+
 std::vector<fs::path> resolveCopyOutputPaths(const fs::path& baseOutput, int copyCount);
 
 std::vector<fs::path> runCharacterReplaceJob(
     const ReplaceTaskConfig& job,
+    net::OpenAiImageClient& apiClient,
+    const PluginHost* plugins,
+    net::CancelToken& cancel,
+    const ReplaceProgressFn& onProgress = {});
+
+std::vector<fs::path> runMultiSourceComposeJob(
+    const MultiSourceComposeTaskConfig& job,
     net::OpenAiImageClient& apiClient,
     const PluginHost* plugins,
     net::CancelToken& cancel,

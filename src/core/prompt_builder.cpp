@@ -85,6 +85,52 @@ std::string buildCharacterReplacePrompt(const ReplacePromptSpec& spec) {
     return prompt;
 }
 
+std::string buildMultiSourceComposePrompt(const MultiSourcePromptSpec& spec) {
+    const size_t srcCount = spec.sourceRoles.size();
+    std::string prompt =
+        "Synthesize ONE cohesive final image by jointly referencing all " + std::to_string(srcCount) +
+        " uploaded input images according to each image's role below. ";
+
+    for (size_t i = 0; i < srcCount; ++i) {
+        std::string role = base::trimAscii(spec.sourceRoles[i]);
+        if (!role.empty()) {
+            prompt += "Image " + std::to_string(i + 1) + " role/purpose: " + role + ". ";
+        } else {
+            prompt += "Image " + std::to_string(i + 1) + ": general visual reference. ";
+        }
+    }
+
+    size_t nextIdx = srcCount + 1;
+    if (spec.hasCharacterRef) {
+        prompt += "Image " + std::to_string(nextIdx) +
+                  " is the primary target character identity reference: keep its facial features, hairstyle, outfit, and colors consistent. ";
+        ++nextIdx;
+    }
+
+    if (spec.styleCount == 1) {
+        prompt += "Image " + std::to_string(nextIdx) +
+                  " is a visual STYLE reference only: adopt its linework, shading, and color treatment without copying its specific pose or scene. ";
+    } else if (spec.styleCount > 1) {
+        prompt += "Images " + std::to_string(nextIdx) + " through " +
+                  std::to_string(nextIdx + spec.styleCount - 1) +
+                  " are visual STYLE references only: adopt their linework, shading, and color treatment without copying their specific poses or scenes. ";
+    }
+
+    if (spec.preserveText) {
+        prompt += "Preserve any intentional captions or typography cleanly if applicable. ";
+    } else {
+        prompt += "Do not include captions, text, or lettering. ";
+    }
+
+    prompt += "Output a single complete image with no extra panels, collages, or watermarks.";
+
+    std::string trimmedUser = base::trimAscii(spec.userInstruction);
+    if (!trimmedUser.empty()) {
+        prompt += "\nUser instructions:\n" + trimmedUser;
+    }
+    return prompt;
+}
+
 std::string buildPromptDrawPrompt(std::string_view userPrompt, size_t styleCount) {
     std::string clean = base::trimAscii(userPrompt);
     if (styleCount == 0) {

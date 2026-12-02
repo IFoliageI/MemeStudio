@@ -37,6 +37,7 @@ enum MainControlId : int {
     IdSourceIndexEdit    = 1004,
     IdNextSourceBtn      = 1005,
     IdJumpSourceCommit   = 1006,
+    IdSourceRolePrompt   = 1007,
 
     IdPickCharacter      = 1010,
     IdResetCrop          = 1011,
@@ -87,6 +88,154 @@ struct DynamicToolbarAction {
     HWND button = nullptr;
 };
 
+// Modal Win32 DPI-aware dialog for editing the optional role/purpose prompt of an input image
+struct SourceRoleDialogState {
+    uikit::DpiContext dpi;
+    HWND editCtrl = nullptr;
+    std::string initialValue;
+    std::string resultValue;
+    std::string headerHint;
+    bool accepted = false;
+};
+
+LRESULT CALLBACK sourceRoleDlgProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<SourceRoleDialogState*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(w, msg, wp, lp);
+
+    constexpr int kIdRoleEdit = 4101;
+    constexpr int kIdOkBtn    = IDOK;
+    constexpr int kIdClearBtn = 4102;
+    constexpr int kIdCancelBtn = IDCANCEL;
+
+    if (msg == WM_CREATE) {
+        st->dpi.updateForWindow(w);
+        const auto& d = st->dpi;
+        HINSTANCE inst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(w, GWLP_HINSTANCE));
+
+        CreateWindowExW(0, L"STATIC", base::utf8ToWideLossy(st->headerHint).c_str(),
+                        WS_CHILD | WS_VISIBLE, d.px(16), d.px(14), d.px(428), d.px(38),
+                        w, nullptr, inst, nullptr);
+
+        st->editCtrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                        d.px(16), d.px(58), d.px(428), d.px(28),
+                        w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdRoleEdit)), inst, nullptr);
+        uikit::setTextUtf8(st->editCtrl, st->initialValue);
+
+        CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                        d.px(206), d.px(102), d.px(74), d.px(30),
+                        w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdOkBtn)), inst, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"清空", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        d.px(288), d.px(102), d.px(74), d.px(30),
+                        w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdClearBtn)), inst, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        d.px(370), d.px(102), d.px(74), d.px(30),
+                        w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCancelBtn)), inst, nullptr);
+
+        d.applyNormalFontToChildren(w);
+        SetFocus(st->editCtrl);
+        SendMessageW(st->editCtrl, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (id == kIdOkBtn) {
+            st->resultValue = base::trimAscii(uikit::getTextUtf8(st->editCtrl));
+            st->accepted = true;
+            DestroyWindow(w);
+            return 0;
+        }
+        if (id == kIdClearBtn) {
+            st->resultValue.clear();
+            st->accepted = true;
+            DestroyWindow(w);
+            return 0;
+        }
+        if (id == kIdCancelBtn) {
+            DestroyWindow(w);
+            return 0;
+        }
+    }
+    if (msg == WM_CLOSE) {
+        DestroyWindow(w);
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+bool showSourceRolePromptDialog(
+    HINSTANCE inst,
+    HWND owner,
+    size_t oneBasedIndex,
+    size_t totalCount,
+    std::string_view fileNameUtf8,
+    std::string_view currentRoleUtf8,
+    std::string& outRoleUtf8) {
+    constexpr const wchar_t* kDlgClass = L"MemeStudioSourceRoleDlgV1";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    if (!GetClassInfoExW(inst, kDlgClass, &wc)) {
+        wc.lpfnWndProc = sourceRoleDlgProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = kDlgClass;
+        RegisterClassExW(&wc);
+    }
+
+    SourceRoleDialogState state;
+    state.initialValue = std::string(currentRoleUtf8);
+    state.headerHint = "第 " + std::to_string(oneBasedIndex) + "/" + std::to_string(totalCount) +
+                       " 张 (" + std::string(fileNameUtf8) +
+                       ")：可选描述该图在多图参考中的作用（如：人物三视参考图、新背景、姿势参考等）";
+
+    uikit::DpiContext ownerDpi;
+    ownerDpi.updateForWindow(owner);
+    int wPx = ownerDpi.px(464);
+    int hPx = ownerDpi.px(184);
+    RECT ownerRc{};
+    GetWindowRect(owner, &ownerRc);
+    int xPx = ownerRc.left + std::max(0L, (ownerRc.right - ownerRc.left - wPx) / 2);
+    int yPx = ownerRc.top + std::max(0L, (ownerRc.bottom - ownerRc.top - hPx) / 2);
+
+    std::wstring title = base::utf8ToWideLossy("输入图作用提示词 (" + std::to_string(oneBasedIndex) + "/" + std::to_string(totalCount) + ")");
+    EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, kDlgClass, title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        xPx, yPx, wPx, hPx, owner, nullptr, inst, &state);
+
+    if (dlg) {
+        MSG m{};
+        while (IsWindow(dlg) && GetMessageW(&m, nullptr, 0, 0) > 0) {
+            if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {
+                DestroyWindow(dlg);
+                break;
+            }
+            if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && m.hwnd == state.editCtrl) {
+                SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+                continue;
+            }
+            if (!IsDialogMessageW(dlg, &m)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (state.accepted) {
+        outRoleUtf8 = std::move(state.resultValue);
+        return true;
+    }
+    return false;
+}
+
 // Pure thin Win32 View driving the UI-independent core::StudioSession backend!
 struct StudioAppWindow {
     HINSTANCE instance = nullptr;
@@ -117,9 +266,10 @@ struct StudioAppWindow {
     HWND openRetouchBtn = nullptr;
     HWND managePluginsBtn = nullptr;
 
-    // Left column (Source + <- [1]/N -> switcher + Character + Styles + Instruction)
+    // Left column (Source + <- [1]/N -> + switcher + Character + Styles + Instruction)
     HWND lblSource = nullptr, pickSourceFilesBtn = nullptr, pickSourceDirBtn = nullptr;
     HWND prevSourceBtn = nullptr, sourceIndexEdit = nullptr, lblSourceSlashTotal = nullptr, nextSourceBtn = nullptr;
+    HWND sourceRolePromptBtn = nullptr;
     HWND lblCharacter = nullptr, pickCharBtn = nullptr, resetCropBtn = nullptr;
     HWND lblStyles = nullptr, addStyleBtn = nullptr, removeStyleBtn = nullptr, styleList = nullptr;
     HWND lblInstruction = nullptr, presetsBtn = nullptr, instructionEdit = nullptr;
@@ -238,17 +388,23 @@ struct StudioAppWindow {
             EnableWindow(prevSourceBtn, FALSE);
             EnableWindow(sourceIndexEdit, FALSE);
             EnableWindow(nextSourceBtn, FALSE);
+            EnableWindow(sourceRolePromptBtn, FALSE);
             cachedSourceAnim = {};
             sourceCanvas.clearImage();
         } else {
             std::string fn = curEntry ? base::wideToUtf8(curEntry->path.filename().wstring()) : "";
-            uikit::setTextUtf8(lblSource, "源表情 (" + fn + ")");
+            std::string labelText = "源表情 (" + fn + ")";
+            if (curEntry && !curEntry->rolePrompt.empty()) {
+                labelText += " · " + curEntry->rolePrompt;
+            }
+            uikit::setTextUtf8(lblSource, labelText);
             uikit::setTextUtf8(sourceIndexEdit, std::to_string(curZeroIdx + 1));
             uikit::setTextUtf8(lblSourceSlashTotal, "/ " + std::to_string(total));
             bool multi = (total > 1);
             EnableWindow(prevSourceBtn, multi ? TRUE : FALSE);
             EnableWindow(sourceIndexEdit, multi ? TRUE : FALSE);
             EnableWindow(nextSourceBtn, multi ? TRUE : FALSE);
+            EnableWindow(sourceRolePromptBtn, TRUE);
 
             cachedSourceAnim = session->currentSourceAnimationSnapshot();
             if (!cachedSourceAnim.frames.empty()) {
@@ -259,7 +415,7 @@ struct StudioAppWindow {
         }
         updatingSourceNavControls = false;
 
-        uikit::setTextUtf8(lblOutput, total > 1 ? "输出目录" : "保存路径");
+        uikit::setTextUtf8(lblOutput, "保存路径");
         if (updateSuggestedOutput && total > 0) {
             uikit::setTextUtf8(outputEdit, base::wideToUtf8(session->suggestedOutputTarget().wstring()));
         }
@@ -563,16 +719,22 @@ struct StudioAppWindow {
         batch.move(sourceCanvas.hwnd(), pad, ly, leftW, srcCanvasH);
         ly += srcCanvasH + d.px(4);
 
-        // Source Switcher Bar: [ <- ]  [  1  ] / N  [ -> ]
-        int navBtnW = d.px(42);
-        int navEditW = d.px(56);
-        int navTotalW = d.px(58);
-        int navGroupW = navBtnW + d.px(6) + navEditW + d.px(4) + navTotalW + d.px(6) + navBtnW;
-        int navStartX = pad + std::max(0, (leftW - navGroupW) / 2);
-        batch.move(prevSourceBtn,       navStartX, ly, navBtnW, d.px(24));
-        batch.move(sourceIndexEdit,     navStartX + navBtnW + d.px(6), ly, navEditW, d.px(24));
-        batch.move(lblSourceSlashTotal, navStartX + navBtnW + d.px(6) + navEditW + d.px(4), ly + d.px(3), navTotalW, d.px(20));
-        batch.move(nextSourceBtn,       navStartX + navGroupW - navBtnW, ly, navBtnW, d.px(24));
+        // Source Switcher Bar (left-aligned) + '+' button on the right for optional per-image role prompt:
+        // [ <- ] [ 1 ] / N [ -> ]  [ + ]
+        int navBtnW = d.px(36);
+        int navEditW = d.px(44);
+        int navTotalW = d.px(44);
+        int navAddBtnW = d.px(28);
+        int navX = pad;
+        batch.move(prevSourceBtn,       navX, ly, navBtnW, d.px(24));
+        navX += navBtnW + d.px(4);
+        batch.move(sourceIndexEdit,     navX, ly, navEditW, d.px(24));
+        navX += navEditW + d.px(4);
+        batch.move(lblSourceSlashTotal, navX, ly + d.px(3), navTotalW, d.px(20));
+        navX += navTotalW + d.px(4);
+        batch.move(nextSourceBtn,       navX, ly, navBtnW, d.px(24));
+        navX += navBtnW + d.px(8);
+        batch.move(sourceRolePromptBtn, navX, ly, navAddBtnW, d.px(24));
         ly += d.px(32);
 
         batch.move(lblCharacter, pad, ly, d.px(110), d.px(22));
@@ -729,6 +891,7 @@ struct StudioAppWindow {
         sourceIndexEdit     = mkEdit(IdSourceIndexEdit, ES_CENTER | ES_NUMBER | ES_AUTOHSCROLL);
         lblSourceSlashTotal = mkLabel(L"/ 0", SS_LEFT);
         nextSourceBtn       = mkBtn(L"->", IdNextSourceBtn);
+        sourceRolePromptBtn = mkBtn(L"+", IdSourceRolePrompt);
 
         // Character section
         lblCharacter = mkLabel(L"目标人物参考");
@@ -921,6 +1084,25 @@ struct StudioAppWindow {
                 SendMessageW(sourceIndexEdit, EM_SETSEL, 0, -1);
                 break;
             }
+            case IdSourceRolePrompt: {
+                if (!session) break;
+                size_t total = session->sourceCount();
+                auto cur = session->currentSourceEntry();
+                if (total == 0 || !cur.has_value()) break;
+                size_t idx = session->currentSourceIndex();
+                std::string fn = base::wideToUtf8(cur->path.filename().wstring());
+                std::string nextRole;
+                if (showSourceRolePromptDialog(instance, hwnd, idx + 1, total, fn, cur->rolePrompt, nextRole)) {
+                    session->setSourceRolePrompt(idx, nextRole);
+                    refreshSourceNavigationAndPreview(false);
+                    if (nextRole.empty()) {
+                        appendLog("已清除第 " + std::to_string(idx + 1) + " 张输入图 (" + fn + ") 的作用提示词");
+                    } else {
+                        appendLog("已设置第 " + std::to_string(idx + 1) + " 张输入图 (" + fn + ") 作用：" + nextRole);
+                    }
+                }
+                break;
+            }
             case IdPickCharacter: {
                 if (auto p = uikit::pickOpenImageFile(hwnd, L"选择目标人物参考图片")) {
                     loadCharacterFromUi(*p);
@@ -1022,15 +1204,10 @@ struct StudioAppWindow {
             }
             case IdBrowseOutput: {
                 if (!session) break;
-                if (session->sourceCount() > 1) {
-                    if (auto dir = uikit::pickFolder(hwnd, L"选择多源批量输出目录")) {
-                        uikit::setTextUtf8(outputEdit, base::wideToUtf8(dir->wstring()));
-                    }
-                } else {
-                    std::filesystem::path curOut = base::utf8ToWideLossy(uikit::getTextUtf8(outputEdit));
-                    if (auto p = uikit::pickSaveOutputFile(hwnd, curOut, cachedSourceAnim.animated)) {
-                        uikit::setTextUtf8(outputEdit, base::wideToUtf8(p->wstring()));
-                    }
+                std::filesystem::path curOut = base::utf8ToWideLossy(uikit::getTextUtf8(outputEdit));
+                bool isGif = (session->sourceCount() == 1 && cachedSourceAnim.animated);
+                if (auto p = uikit::pickSaveOutputFile(hwnd, curOut, isGif)) {
+                    uikit::setTextUtf8(outputEdit, base::wideToUtf8(p->wstring()));
                 }
                 break;
             }

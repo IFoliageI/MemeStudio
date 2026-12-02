@@ -339,6 +339,32 @@ void testEngineCAbiAndMultiSourceNavigation(const std::filesystem::path& sandbox
     summary = nlohmann::json::parse(std::string(reinterpret_cast<char*>(summaryBuf.data), summaryBuf.size));
     meme_engine_free_buffer(&summaryBuf);
     EXPECT(summary.at("current_index") == 0);
+    EXPECT(summary.at("suggested_output").get<std::string>().ends_with("-composed.png"));
+
+    // Test optional per-source role prompt via C ABI
+    EXPECT(meme_session_set_source_role_prompt(session, 0, "人物三视参考图", &summaryBuf, &err) == 0);
+    meme_engine_free_buffer(&summaryBuf);
+    EXPECT(meme_session_set_source_role_prompt(session, 1, "新背景", &summaryBuf, &err) == 0);
+    summary = nlohmann::json::parse(std::string(reinterpret_cast<char*>(summaryBuf.data), summaryBuf.size));
+    meme_engine_free_buffer(&summaryBuf);
+    EXPECT(summary.at("items").at(0).at("role_prompt") == "人物三视参考图");
+    EXPECT(summary.at("items").at(1).at("role_prompt") == "新背景");
+    EXPECT(summary.at("items").at(2).at("role_prompt") == "");
+
+    // Verify multi-source joint compose prompt builder
+    std::vector<std::string> roles{"人物三视参考图", "新背景", ""};
+    core::MultiSourcePromptSpec multiSpec;
+    multiSpec.sourceRoles = roles;
+    multiSpec.hasCharacterRef = true;
+    multiSpec.styleCount = 1;
+    multiSpec.userInstruction = "Make it lively";
+    std::string pMulti = core::buildMultiSourceComposePrompt(multiSpec);
+    EXPECT(pMulti.find("Image 1 role/purpose: 人物三视参考图") != std::string::npos);
+    EXPECT(pMulti.find("Image 2 role/purpose: 新背景") != std::string::npos);
+    EXPECT(pMulti.find("Image 3: general visual reference") != std::string::npos);
+    EXPECT(pMulti.find("Image 4 is the primary target character") != std::string::npos);
+    EXPECT(pMulti.find("Image 5 is a visual STYLE reference") != std::string::npos);
+    EXPECT(pMulti.find("Make it lively") != std::string::npos);
 
     // Read premultiplied PARGB32 frame for index 0 (B=200, A=128 -> B_premul = (200*128+127)/255 = 100)
     uint32_t fw = 0, fh = 0, delay = 0;

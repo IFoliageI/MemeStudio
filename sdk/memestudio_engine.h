@@ -78,6 +78,13 @@ MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_step_source_index(
     MemeEngineBuffer* out_entry_json,
     MemeEngineBuffer* out_err_utf8);
 
+MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_set_source_role_prompt(
+    MemeEngineSession* session,
+    size_t zero_based_index,
+    const char* role_prompt_utf8,
+    MemeEngineBuffer* out_summary_json,
+    MemeEngineBuffer* out_err_utf8);
+
 MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_get_queue_summary(
     MemeEngineSession* session,
     MemeEngineBuffer* out_summary_json);

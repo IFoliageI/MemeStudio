@@ -200,6 +200,13 @@ bool StudioSession::stepSourceIndex(int delta) {
     return true;
 }
 
+bool StudioSession::setSourceRolePrompt(size_t zeroBasedIndex, std::string rolePrompt) {
+    std::lock_guard lock(stateMutex_);
+    if (zeroBasedIndex >= sources_.size()) return false;
+    sources_[zeroBasedIndex].rolePrompt = base::trimAscii(rolePrompt);
+    return true;
+}
+
 media::Animation StudioSession::currentSourceAnimationSnapshot() const {
     std::lock_guard lock(stateMutex_);
     return currentSourceAnim_;
@@ -208,11 +215,11 @@ media::Animation StudioSession::currentSourceAnimationSnapshot() const {
 fs::path StudioSession::suggestedOutputTarget() const {
     std::lock_guard lock(stateMutex_);
     if (sources_.empty()) return {};
+    const auto& s = sources_.front();
     if (sources_.size() == 1) {
-        const auto& s = sources_.front();
         return s.path.parent_path() / (s.path.stem().wstring() + L"-edited" + (s.animated ? L".gif" : L".png"));
     }
-    return sources_.front().path.parent_path() / L"MemeStudio-Output";
+    return s.path.parent_path() / (s.path.stem().wstring() + L"-composed.png");
 }
 
 void StudioSession::loadCharacterFile(const fs::path& path) {
@@ -489,8 +496,8 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
     baseTask.provider = effectiveProvider();
 
     if (queueSnap.empty()) throw Error("请先选择至少 1 张源表情素材或导入目录");
-    if (baseTask.characterPath.empty()) throw Error("请先选择目标人物参考图");
-    if (outputTarget.empty()) throw Error(queueSnap.size() > 1 ? "请指定多源批量输出目录" : "请指定结果保存路径");
+    if (queueSnap.size() == 1 && baseTask.characterPath.empty()) throw Error("请先选择目标人物参考图");
+    if (outputTarget.empty()) throw Error("请指定结果保存路径");
 
     saveStudioSettings(settingsSnapshot());
 
@@ -521,53 +528,29 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
                     emit(std::move(ev));
                 });
             } else {
-                // Multi-source queue mode directly inside StudioSession!
-                fs::create_directories(outputTarget);
-                std::unordered_set<std::wstring> inputKeys;
-                for (const auto& s : queueSnap) inputKeys.insert(base::canonicalPathKey(s.path));
-                inputKeys.insert(base::canonicalPathKey(baseTask.characterPath));
-                for (const auto& st : baseTask.stylePaths) inputKeys.insert(base::canonicalPathKey(st));
-
-                std::unordered_set<std::wstring> usedOutputStems;
-                int totalItems = static_cast<int>(queueSnap.size());
-                for (int i = 0; i < totalItems; ++i) {
-                    cancelToken_.verify();
-                    const auto& srcItem = queueSnap[static_cast<size_t>(i)];
-                    std::wstring stem = srcItem.path.stem().wstring();
-                    if (stem.empty()) stem = L"meme";
-                    std::wstring ext = srcItem.animated ? L".gif" : L".png";
-
-                    std::wstring outName = stem + L"-edited";
-                    if (!usedOutputStems.insert(lowerWide(outName)).second) {
-                        std::string pUtf8 = base::wideToUtf8(srcItem.path.wstring());
-                        std::string shortHash = base::sha256Hex(std::span<const uint8_t>(
-                            reinterpret_cast<const uint8_t*>(pUtf8.data()), pUtf8.size())).substr(0, 6);
-                        outName = stem + L"_" + base::utf8ToWideStrict(shortHash) + L"-edited";
-                        usedOutputStems.insert(lowerWide(outName));
-                    }
-
-                    fs::path itemOutPath = outputTarget / (outName + ext);
-                    if (inputKeys.contains(base::canonicalPathKey(itemOutPath))) {
-                        throw Error("多源输出文件路径与输入素材冲突：" + base::wideToUtf8(itemOutPath.wstring()));
-                    }
-
-                    ReplaceTaskConfig itemTask = baseTask;
-                    itemTask.sourcePath = srcItem.path;
-                    itemTask.outputPath = itemOutPath;
-
-                    std::string prefix = "[" + std::to_string(i + 1) + "/" + std::to_string(totalItems) + "] ";
-                    auto subOutputs = runCharacterReplaceJob(itemTask, client, activePlugins, cancelToken_,
-                        [this, i, totalItems, &prefix](const ReplaceProgress& subProg) {
-                            SessionEvent ev;
-                            ev.kind = SessionEvent::Kind::Progress;
-                            ev.progress.completedFrames = i;
-                            ev.progress.totalFrames = totalItems;
-                            ev.progress.previewImage = subProg.previewImage;
-                            ev.progress.messageUtf8 = prefix + subProg.messageUtf8;
-                            emit(std::move(ev));
-                        });
-                    allOutputs.insert(allOutputs.end(), subOutputs.begin(), subOutputs.end());
+                // Home multi-source mode: jointly reference ALL input images (with optional per-image role prompts)
+                // to synthesize ONE cohesive output image!
+                MultiSourceComposeTaskConfig composeTask;
+                composeTask.provider = baseTask.provider;
+                composeTask.sources.reserve(queueSnap.size());
+                for (const auto& s : queueSnap) {
+                    composeTask.sources.push_back(MultiSourceInputItem{s.path, s.rolePrompt});
                 }
+                composeTask.characterPath = baseTask.characterPath;
+                composeTask.characterCrop = baseTask.characterCrop;
+                composeTask.stylePaths = baseTask.stylePaths;
+                composeTask.outputPath = outputTarget;
+                composeTask.instruction = baseTask.instruction;
+                composeTask.copyCount = baseTask.copyCount;
+                composeTask.preserveText = baseTask.preserveText;
+
+                allOutputs = runMultiSourceComposeJob(composeTask, client, activePlugins, cancelToken_,
+                    [this](const ReplaceProgress& prog) {
+                        SessionEvent ev;
+                        ev.kind = SessionEvent::Kind::Progress;
+                        ev.progress = prog;
+                        emit(std::move(ev));
+                    });
             }
 
             setResultFiles(allOutputs);

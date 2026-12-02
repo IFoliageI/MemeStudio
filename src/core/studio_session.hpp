@@ -27,6 +27,7 @@ struct SourceQueueEntry {
     uint32_t height = 0;
     uint32_t frameCount = 1;
     bool animated = false;
+    std::string rolePrompt; // Optional user description of this input image's role (e.g. "人物三视参考图", "新背景")
 };
 
 struct SessionEvent {
@@ -108,9 +109,10 @@ public:
 
     bool selectSourceIndex(size_t zeroBasedIndex);
     bool stepSourceIndex(int delta); // Wraps cleanly across 0 .. N-1
+    bool setSourceRolePrompt(size_t zeroBasedIndex, std::string rolePrompt);
 
     media::Animation currentSourceAnimationSnapshot() const;
-    fs::path suggestedOutputTarget() const; // File path when N==1, output directory when N>1
+    fs::path suggestedOutputTarget() const; // Single file path (multi-source jointly composes one .png image)
 
     // ==================== Character, Styles, Instruction & Results ====================
     void loadCharacterFile(const fs::path& path);
