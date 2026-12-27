@@ -517,11 +517,13 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
             });
 
             std::vector<fs::path> allOutputs;
+            std::string jobWarning;
             if (queueSnap.size() == 1) {
                 ReplaceTaskConfig single = baseTask;
                 single.sourcePath = queueSnap.front().path;
                 single.outputPath = outputTarget;
-                allOutputs = runCharacterReplaceJob(single, client, activePlugins, cancelToken_, [this](const ReplaceProgress& prog) {
+                allOutputs = runCharacterReplaceJob(single, client, activePlugins, cancelToken_, [this, &jobWarning](const ReplaceProgress& prog) {
+                    if (prog.messageUtf8.starts_with("后处理失败")) jobWarning = prog.messageUtf8;
                     SessionEvent ev;
                     ev.kind = SessionEvent::Kind::Progress;
                     ev.progress = prog;
@@ -545,7 +547,8 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
                 composeTask.preserveText = baseTask.preserveText;
 
                 allOutputs = runMultiSourceComposeJob(composeTask, client, activePlugins, cancelToken_,
-                    [this](const ReplaceProgress& prog) {
+                    [this, &jobWarning](const ReplaceProgress& prog) {
+                        if (prog.messageUtf8.starts_with("后处理失败")) jobWarning = prog.messageUtf8;
                         SessionEvent ev;
                         ev.kind = SessionEvent::Kind::Progress;
                         ev.progress = prog;
@@ -559,6 +562,7 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
             SessionEvent doneEv;
             doneEv.kind = SessionEvent::Kind::JobSucceeded;
             doneEv.outputs = std::move(allOutputs);
+            doneEv.message = std::move(jobWarning);
             emit(std::move(doneEv));
         } catch (const std::exception& e) {
             workerBusy_.store(false, std::memory_order_release);
@@ -622,7 +626,9 @@ void StudioSession::startPromptDrawJob(PromptDrawTaskConfig task) {
     workerThread_ = std::thread([this, task = std::move(task)]() {
         HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
-            auto outs = runPromptDrawSync(task, cancelToken_, [this](const ReplaceProgress& prog) {
+            std::string jobWarning;
+            auto outs = runPromptDrawSync(task, cancelToken_, [this, &jobWarning](const ReplaceProgress& prog) {
+                if (prog.messageUtf8.starts_with("后处理失败")) jobWarning = prog.messageUtf8;
                 SessionEvent ev;
                 ev.kind = SessionEvent::Kind::Progress;
                 ev.progress = prog;
@@ -632,6 +638,7 @@ void StudioSession::startPromptDrawJob(PromptDrawTaskConfig task) {
             SessionEvent doneEv;
             doneEv.kind = SessionEvent::Kind::JobSucceeded;
             doneEv.outputs = std::move(outs);
+            doneEv.message = std::move(jobWarning);
             emit(std::move(doneEv));
         } catch (const std::exception& e) {
             workerBusy_.store(false, std::memory_order_release);
@@ -655,7 +662,9 @@ void StudioSession::startRetouchJob(RetouchTaskConfig task) {
     workerThread_ = std::thread([this, task = std::move(task)]() {
         HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
-            auto outs = runRetouchSync(task, cancelToken_, [this](const ReplaceProgress& prog) {
+            std::string jobWarning;
+            auto outs = runRetouchSync(task, cancelToken_, [this, &jobWarning](const ReplaceProgress& prog) {
+                if (prog.messageUtf8.starts_with("后处理失败")) jobWarning = prog.messageUtf8;
                 SessionEvent ev;
                 ev.kind = SessionEvent::Kind::Progress;
                 ev.progress = prog;
@@ -665,6 +674,7 @@ void StudioSession::startRetouchJob(RetouchTaskConfig task) {
             SessionEvent doneEv;
             doneEv.kind = SessionEvent::Kind::JobSucceeded;
             doneEv.outputs = std::move(outs);
+            doneEv.message = std::move(jobWarning);
             emit(std::move(doneEv));
         } catch (const std::exception& e) {
             workerBusy_.store(false, std::memory_order_release);

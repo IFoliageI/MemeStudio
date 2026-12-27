@@ -147,6 +147,80 @@ void testMediaGifDisposalAndQuantizer(const std::filesystem::path& sandbox) {
     media::Image composited = media::preserveRegionOutside(orig, edited, media::NormalizedRect{0.25, 0.25, 0.5, 0.5});
     EXPECT(composited.pixels[0] == 10);
     EXPECT(composited.pixels[(10 * 20 + 10) * 4] == 200);
+
+    // Proportional aspect-preserving fit (must center-crop rather than stretch non-proportionally!)
+    // Create a 100x100 square with red top/bottom bars (rows 0..19 and 80..99) and green center band (rows 20..79).
+    // Fitting into 160x80 (2:1) must crop top/bottom symmetrically -> resulting image is 160x80 and purely green!
+    media::Image sq = media::allocateImage(100, 100);
+    for (uint32_t y = 0; y < 100; ++y) {
+        bool isBar = (y < 20 || y >= 80);
+        for (uint32_t x = 0; x < 100; ++x) {
+            uint8_t* p = sq.pixels.data() + (size_t(y) * 100 + x) * 4;
+            p[0] = 0;
+            p[1] = isBar ? 0 : 240;
+            p[2] = isBar ? 240 : 0;
+            p[3] = 255;
+        }
+    }
+    media::Image fitted = media::fitImageToSizeProportional(sq, 160, 80);
+    EXPECT(fitted.width == 160 && fitted.height == 80);
+    // Top-center pixel (80, 0) must come from green band (cropped out the red top bar!)
+    const uint8_t* topMid = fitted.pixels.data() + (0 * 160 + 80) * 4;
+    EXPECT(topMid[1] > 200 && topMid[2] < 40);
+
+    // Auto size matching by source aspect ratio (local exact 32px-aligned vs cloud standard presets)
+    std::string local16x9 = media::resolveAutoSizeForAspect("auto", 1920, 1080, true);
+    EXPECT(local16x9 == "1376x768");
+    std::string local9x16 = media::resolveAutoSizeForAspect("", 1080, 1920, true);
+    EXPECT(local9x16 == "768x1376");
+    std::string localSquare = media::resolveAutoSizeForAspect("auto", 600, 600, true);
+    EXPECT(localSquare == "1024x1024");
+    EXPECT(media::resolveAutoSizeForAspect("auto", 1920, 1080, false) == "1536x1024");
+    EXPECT(media::resolveAutoSizeForAspect("auto", 1080, 1920, false) == "1024x1536");
+    EXPECT(media::resolveAutoSizeForAspect("auto", 800, 800, false) == "1024x1024");
+    EXPECT(media::resolveAutoSizeForAspect("768x512", 1920, 1080, true) == "768x512");
+
+    // End-to-end core engine check: non-square 160x90 replace job auto-matches size to 1376x768 on local endpoint
+    // and preserves generated aspect ratio (no forced non-proportional stretching back to 160x90!)
+    {
+        auto srcPath = sandbox / L"wide_source.png";
+        auto charPath = sandbox / L"char_ref.png";
+        auto outPath = sandbox / L"wide_out.png";
+        media::savePngFile(srcPath, media::allocateImage(160, 90));
+        media::savePngFile(charPath, media::allocateImage(64, 64));
+
+        std::string capturedSize;
+        net::WinHttpPool pool;
+        net::OpenAiImageClient mockClient(pool, [&](
+            std::string_view,
+            const net::ProviderConfig& prov,
+            const nlohmann::json&,
+            std::span<const net::UploadPart>,
+            net::CancelToken&,
+            const net::ImagePreviewFn&,
+            base::Bytes& outResp) -> bool {
+            capturedSize = prov.size;
+            outResp = media::encodePng(media::allocateImage(640, 360));
+            return true;
+        });
+
+        core::ReplaceTaskConfig cfg;
+        cfg.provider.baseUrl = "http://127.0.0.1:18191/v1";
+        cfg.provider.apiKey = "sk-test";
+        cfg.provider.model = "local-model";
+        cfg.provider.size = "auto";
+        cfg.sourcePath = srcPath;
+        cfg.characterPath = charPath;
+        cfg.outputPath = outPath;
+        cfg.allowResume = false;
+
+        net::CancelToken cancel;
+        auto outs = core::runCharacterReplaceJob(cfg, mockClient, nullptr, cancel);
+        EXPECT(outs.size() == 1);
+        EXPECT(capturedSize == "1376x768");
+        auto outMeta = media::probeMediaMetadata(outPath);
+        EXPECT(outMeta.width == 640 && outMeta.height == 360);
+    }
 }
 
 void testNetEndpointsRedactorAndSse() {
@@ -289,6 +363,13 @@ void testRealPluginHostLoadsExternalDll(const std::filesystem::path& sandbox) {
 
     auto statusJson = host.invokeCommand("memestudio.example", "status", nlohmann::json::object(), nullptr, cancel);
     EXPECT(statusJson.value("enabled", false) == true);
+
+    // Verify tryProcessFramesBatch succeeds cleanly on valid plugins without altering frame count
+    std::vector<media::Frame> sampleFrames{media::Frame{media::allocateImage(16, 16), 100}};
+    std::string warnMsg;
+    EXPECT(host.tryProcessFramesBatch("output", nlohmann::json::object(), sampleFrames, cancel, warnMsg) == true);
+    EXPECT(warnMsg.empty());
+    EXPECT(sampleFrames.size() == 1 && sampleFrames[0].image.width == 16 && sampleFrames[0].image.height == 16);
 }
 
 void testEngineCAbiAndMultiSourceNavigation(const std::filesystem::path& sandbox) {

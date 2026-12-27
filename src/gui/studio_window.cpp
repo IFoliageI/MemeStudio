@@ -620,6 +620,9 @@ struct StudioAppWindow {
                         std::string msg = ev.outputs.size() == 1
                             ? ("生成完成：" + base::wideToUtf8(ev.outputs.front().wstring()))
                             : ("批量生成完成（共 " + std::to_string(ev.outputs.size()) + " 个结果文件）");
+                        if (!ev.message.empty()) {
+                            msg = ev.message + "（已保存至 " + base::wideToUtf8(ev.outputs.front().wstring()) + "）";
+                        }
                         uikit::setTextUtf8(statusLabel, msg);
                         appendLog(msg);
                     }

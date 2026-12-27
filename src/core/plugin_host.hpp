@@ -95,6 +95,14 @@ public:
         const nlohmann::json& context,
         std::span<media::Frame> frames,
         net::CancelToken& cancel) const;
+    // Non-destructive post-processing variant: preserves the last valid frames if a plugin fails,
+    // populates outWarning, and returns false (still rethrows explicit CancelledError).
+    bool tryProcessFramesBatch(
+        std::string_view stage,
+        const nlohmann::json& context,
+        std::span<media::Frame> frames,
+        net::CancelToken& cancel,
+        std::string& outWarning) const;
 
     // Transport interceptor adapter compatible with OpenAiImageClient::ApiTransportInterceptor
     bool tryInterceptApi(

@@ -90,10 +90,21 @@ std::vector<fs::path> runPromptDrawJob(
 
         media::Image generated = apiClient.generateImage(job.provider, prompt, styleUploads, cancel, previewCb);
         std::vector<media::Frame> outFrame{media::Frame{std::move(generated), 100}};
+        std::string postProcessWarning;
         if (plugins) {
-            plugins->processFramesBatch("output", nlohmann::json{{"workflow", "draw"}}, outFrame, cancel);
+            plugins->tryProcessFramesBatch("output", nlohmann::json{{"workflow", "draw"}}, outFrame, cancel, postProcessWarning);
         }
         media::savePngFile(outPaths[static_cast<size_t>(copyIdx)], outFrame[0].image);
+        if (!postProcessWarning.empty() && onProgress) {
+            ReplaceProgress prog;
+            prog.completedFrames = copyIdx + 1;
+            prog.totalFrames = copyCount;
+            prog.currentCopyIndex = copyIdx;
+            prog.totalCopies = copyCount;
+            prog.previewImage = std::make_shared<media::Image>(media::limitImageEdge(outFrame[0].image, 1024));
+            prog.messageUtf8 = "后处理失败，已保留并保存前一步生成结果：" + postProcessWarning;
+            onProgress(prog);
+        }
     }
     return outPaths;
 }

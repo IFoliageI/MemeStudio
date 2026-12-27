@@ -884,6 +884,94 @@ void PluginHost::processFramesBatch(
     }
 }
 
+bool PluginHost::tryProcessFramesBatch(
+    std::string_view stage,
+    const nlohmann::json& context,
+    std::span<media::Frame> frames,
+    net::CancelToken& cancel,
+    std::string& outWarning) const {
+    outWarning.clear();
+    if (frames.empty()) return true;
+    std::string stageStr(stage);
+    std::string ctxDump = context.dump();
+
+    for (const auto& m : modules_) {
+        if (!m->descriptor->process_frames_batch) continue;
+        cancel.verify();
+
+        std::vector<MemeStudioImageBufferV2> views;
+        views.reserve(frames.size());
+        bool allocOk = true;
+        for (auto& f : frames) {
+            size_t bytes = f.image.pixels.size();
+            auto* px = static_cast<uint8_t*>(std::malloc(bytes));
+            if (!px) {
+                for (auto& prev : views) std::free(prev.bgra_pixels);
+                allocOk = false;
+                break;
+            }
+            std::memcpy(px, f.image.pixels.data(), bytes);
+            views.push_back(MemeStudioImageBufferV2{
+                f.image.width, f.image.height, f.image.stride(), f.delayMs, px
+            });
+        }
+        if (!allocOk) {
+            outWarning = "帧缓冲区分配失败（" + m->manifest.id + "）";
+            if (callbacks_.onLog) callbacks_.onLog(2, m->manifest.id, "后处理失败，已保留前一步生成结果：" + outWarning);
+            return false;
+        }
+
+        MemeStudioBytesV2 outErr{};
+        int32_t rc = m->descriptor->process_frames_batch(
+            m->instance,
+            stageStr.c_str(),
+            ctxDump.c_str(),
+            views.data(),
+            views.size(),
+            reinterpret_cast<MemeStudioCancelTokenV2*>(&cancel),
+            &outErr);
+        std::string errMsg = takeAbiString(outErr);
+
+        if (rc != 0) {
+            for (auto& v : views) if (v.bgra_pixels) std::free(v.bgra_pixels);
+            if (cancel.isStopped()) throw CancelledError();
+            outWarning = "插件后处理失败（" + m->manifest.id + "）" + (errMsg.empty() ? "" : "：" + errMsg);
+            if (callbacks_.onLog) callbacks_.onLog(2, m->manifest.id, "后处理失败，已保留前一步生成结果：" + outWarning);
+            return false;
+        }
+
+        // Stage into a temporary vector first so partial copy errors can never corrupt frames!
+        try {
+            std::vector<media::Frame> adopted;
+            adopted.reserve(frames.size());
+            for (size_t i = 0; i < frames.size(); ++i) {
+                const auto& v = views[i];
+                media::Image nextImg = media::allocateImage(v.width, v.height);
+                for (uint32_t y = 0; y < nextImg.height; ++y) {
+                    std::memcpy(
+                        nextImg.pixels.data() + static_cast<size_t>(y) * nextImg.stride(),
+                        v.bgra_pixels + static_cast<size_t>(y) * v.stride,
+                        nextImg.stride());
+                }
+                adopted.push_back(media::Frame{std::move(nextImg), v.delay_ms});
+            }
+            for (size_t i = 0; i < frames.size(); ++i) {
+                frames[i] = std::move(adopted[i]);
+            }
+        } catch (const CancelledError&) {
+            for (auto& v : views) if (v.bgra_pixels) std::free(v.bgra_pixels);
+            throw;
+        } catch (const std::exception& e) {
+            for (auto& v : views) if (v.bgra_pixels) std::free(v.bgra_pixels);
+            outWarning = "采用插件后处理结果失败（" + m->manifest.id + "）：" + std::string(e.what());
+            if (callbacks_.onLog) callbacks_.onLog(2, m->manifest.id, "后处理失败，已保留前一步生成结果：" + outWarning);
+            return false;
+        }
+        for (auto& v : views) if (v.bgra_pixels) std::free(v.bgra_pixels);
+    }
+    return true;
+}
+
 bool PluginHost::tryInterceptApi(
     std::string_view op,
     const net::ProviderConfig& provider,

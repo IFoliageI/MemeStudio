@@ -1,10 +1,12 @@
 #include "media/image_ops.hpp"
 #include "media/wic_codec.hpp"
 #include "base/error.hpp"
+#include "base/utf8.hpp"
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -73,6 +75,112 @@ Image resizeImage(const Image& src, uint32_t targetWidth, uint32_t targetHeight)
     checkHr(converter->CopyPixels(
         nullptr, dst.stride(), static_cast<UINT>(dst.pixels.size()), dst.pixels.data()), "拷贝缩放像素");
     return dst;
+}
+
+Image fitImageToSizeProportional(const Image& src, uint32_t targetWidth, uint32_t targetHeight) {
+    if (src.empty()) {
+        throw Error("无法等比适配空图像");
+    }
+    if (targetWidth == 0 || targetHeight == 0) {
+        throw Error("目标尺寸宽高必须大于 0");
+    }
+    if (src.width == targetWidth && src.height == targetHeight) {
+        return src;
+    }
+
+    const double srcAspect = static_cast<double>(src.width) / static_cast<double>(src.height);
+    const double dstAspect = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+    const double relDiff = std::abs(srcAspect - dstAspect) / std::max(srcAspect, dstAspect);
+
+    // Within 2% rounding tolerance (e.g., 16px/32px latent alignment), direct scale is already visually proportional.
+    if (relDiff <= 0.02) {
+        return resizeImage(src, targetWidth, targetHeight);
+    }
+
+    // Aspect ratios differ significantly: center-crop uniformly to match target aspect, NEVER stretch non-proportionally!
+    uint32_t cropX = 0;
+    uint32_t cropY = 0;
+    uint32_t cropW = src.width;
+    uint32_t cropH = src.height;
+    if (srcAspect > dstAspect) {
+        cropW = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::lround(static_cast<double>(src.height) * dstAspect)),
+            1u, src.width);
+        cropX = (src.width - cropW) / 2;
+    } else {
+        cropH = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::lround(static_cast<double>(src.width) / dstAspect)),
+            1u, src.height);
+        cropY = (src.height - cropH) / 2;
+    }
+
+    Image cropped = allocateImage(cropW, cropH);
+    for (uint32_t row = 0; row < cropH; ++row) {
+        std::memcpy(
+            cropped.pixels.data() + static_cast<size_t>(row) * cropW * 4,
+            src.pixels.data() + (static_cast<size_t>(cropY + row) * src.width + cropX) * 4,
+            static_cast<size_t>(cropW) * 4);
+    }
+    return resizeImage(cropped, targetWidth, targetHeight);
+}
+
+std::string resolveAutoSizeForAspect(
+    std::string_view configuredSize,
+    uint32_t refWidth,
+    uint32_t refHeight,
+    bool isLocalEndpoint) {
+    std::string trimmed = base::trimAscii(configuredSize);
+    std::string lower = trimmed;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (!lower.empty() && lower != "auto") {
+        return trimmed;
+    }
+    if (refWidth == 0 || refHeight == 0) {
+        return trimmed.empty() ? "auto" : trimmed;
+    }
+
+    const double aspect = static_cast<double>(refWidth) / static_cast<double>(refHeight);
+    if (!isLocalEndpoint) {
+        if (aspect >= 1.18) return "1536x1024";
+        if (aspect <= (1.0 / 1.18)) return "1024x1536";
+        return "1024x1024";
+    }
+
+    // Local inference backends support arbitrary 32px-aligned dimensions (divisible by both 16 and 32).
+    constexpr double kTargetArea = 1024.0 * 1024.0;
+    constexpr double kMinEdge = 512.0;
+    constexpr double kMaxEdge = 1536.0;
+
+    double w = std::sqrt(kTargetArea * aspect);
+    double h = std::sqrt(kTargetArea / aspect);
+    if (w > kMaxEdge) {
+        double s = kMaxEdge / w;
+        w *= s;
+        h *= s;
+    }
+    if (h > kMaxEdge) {
+        double s = kMaxEdge / h;
+        w *= s;
+        h *= s;
+    }
+    if (w < kMinEdge) {
+        double s = kMinEdge / w;
+        w *= s;
+        h = std::min(kMaxEdge, h * s);
+    }
+    if (h < kMinEdge) {
+        double s = kMinEdge / h;
+        h *= s;
+        w = std::min(kMaxEdge, w * s);
+    }
+
+    auto snap32 = [](double v) -> uint32_t {
+        int snapped = static_cast<int>(std::lround(v / 32.0)) * 32;
+        return static_cast<uint32_t>(std::clamp(snapped, 256, 2048));
+    };
+    uint32_t outW = snap32(w);
+    uint32_t outH = snap32(h);
+    return std::to_string(outW) + "x" + std::to_string(outH);
 }
 
 Image limitImageEdge(const Image& src, uint32_t maxEdge) {

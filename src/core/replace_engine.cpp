@@ -41,6 +41,17 @@ std::vector<fs::path> resolveCopyOutputPaths(const fs::path& baseOutput, int cop
 
 namespace {
 
+bool isLocalInferenceTarget(const net::ProviderConfig& provider, const PluginHost* plugins) noexcept {
+    if (plugins && plugins->sessionEndpointOverride().has_value()) {
+        return true;
+    }
+    try {
+        return net::parseAndValidateUrl(provider.baseUrl, true).isLoopback;
+    } catch (...) {
+        return false;
+    }
+}
+
 void runSingleReplaceCopy(
     const ReplaceTaskConfig& job,
     const fs::path& destOutput,
@@ -73,6 +84,17 @@ void runSingleReplaceCopy(
         throw Error("静态图片素材的输出文件扩展名必须为 .png");
     }
 
+    // Auto-match "auto" / empty size to the source image aspect ratio to avoid distorted outputs
+    net::ProviderConfig effectiveProvider = job.provider;
+    if (!sourceAnim.frames.empty()) {
+        const auto& firstImg = sourceAnim.frames.front().image;
+        effectiveProvider.size = media::resolveAutoSizeForAspect(
+            job.provider.size,
+            firstImg.width,
+            firstImg.height,
+            isLocalInferenceTarget(job.provider, plugins));
+    }
+
     // Build deterministic manifest for resume cache inside %LOCALAPPDATA%\MemeStudio\cache\jobs\<hash>
     // (Zero .memestudio companion folders next to user output files!)
     nlohmann::json manifest{
@@ -83,7 +105,7 @@ void runSingleReplaceCopy(
         {"endpoint", net::resolveOpenAiUrl(job.provider.baseUrl, net::EndpointKind::ImageEdits)},
         {"model", base::trimAscii(job.provider.model)},
         {"quality", job.provider.quality},
-        {"size", job.provider.size},
+        {"size", effectiveProvider.size},
         {"complexity", job.provider.complexity},
         {"output_format", job.provider.outputFormat},
         {"output_compression", job.provider.compression},
@@ -149,7 +171,8 @@ void runSingleReplaceCopy(
             if (fs::exists(cachedFramePath, ec)) {
                 try {
                     media::Image cached = media::decodeFirstFrame(cachedFramePath);
-                    if (cached.width == origFrameImg.width && cached.height == origFrameImg.height) {
+                    if (!cached.empty() &&
+                        (!sourceAnim.animated || (cached.width == origFrameImg.width && cached.height == origFrameImg.height))) {
                         frameResult = std::move(cached);
                     }
                 } catch (...) {
@@ -228,7 +251,7 @@ void runSingleReplaceCopy(
             }
 
             frameResult = apiClient.editImage(
-                job.provider,
+                effectiveProvider,
                 promptText,
                 uploads,
                 cancel,
@@ -249,7 +272,11 @@ void runSingleReplaceCopy(
                 });
 
             cancel.verify();
-            frameResult = media::resizeImage(frameResult, origFrameImg.width, origFrameImg.height);
+            // Animated GIFs require uniform frame dimensions; use proportional fit (NEVER non-proportional stretch!).
+            // Static single images preserve the model's true proportions and native resolution without distortion.
+            if (sourceAnim.animated) {
+                frameResult = media::fitImageToSizeProportional(frameResult, origFrameImg.width, origFrameImg.height);
+            }
             if (job.allowResume) {
                 media::savePngFile(cachedFramePath, frameResult);
             }
@@ -292,13 +319,15 @@ void runSingleReplaceCopy(
 
     cancel.verify();
     // Batch post-process ALL generated frames in ONE call (enables single-process Waifu2x batch upscale!)
+    // Never discard the already-generated image if a post-processor fails: preserve and save the prior step's product!
+    std::string postProcessWarning;
     if (plugins) {
         nlohmann::json outCtx{
             {"mode", "replace"},
             {"output", base::wideToUtf8(destOutput.wstring())},
             {"animated", sourceAnim.animated}
         };
-        plugins->processFramesBatch("output", outCtx, generated, cancel);
+        plugins->tryProcessFramesBatch("output", outCtx, generated, cancel, postProcessWarning);
     }
 
     cancel.verify();
@@ -309,6 +338,18 @@ void runSingleReplaceCopy(
         media::saveGifFile(destOutput, generated, sourceAnim.loopCount);
     } else {
         media::savePngFile(destOutput, generated.front().image);
+    }
+    if (!postProcessWarning.empty() && report) {
+        report(ReplaceProgress{
+            totalOutFrames,
+            totalOutFrames,
+            copyIndex,
+            job.copyCount,
+            -1,
+            -1,
+            "后处理失败，已保留并保存前一步生成结果：" + postProcessWarning,
+            std::make_shared<media::Image>(media::limitImageEdge(generated.front().image, 1024))
+        });
     }
 
     // Clean up resume cache directory automatically upon successful completion!
@@ -523,6 +564,14 @@ std::vector<fs::path> runMultiSourceComposeJob(
     pSpec.preserveText = job.preserveText;
     pSpec.userInstruction = job.instruction;
     std::string basePrompt = buildMultiSourceComposePrompt(pSpec);
+    net::ProviderConfig effectiveProvider = job.provider;
+    if (!preparedInputs.empty()) {
+        effectiveProvider.size = media::resolveAutoSizeForAspect(
+            job.provider.size,
+            preparedInputs.front().image.width,
+            preparedInputs.front().image.height,
+            isLocalInferenceTarget(job.provider, plugins));
+    }
 
     for (int copyIdx = 0; copyIdx < job.copyCount; ++copyIdx) {
         cancel.verify();
@@ -548,7 +597,7 @@ std::vector<fs::path> runMultiSourceComposeJob(
         }
 
         media::Image result = apiClient.editImage(
-            job.provider,
+            effectiveProvider,
             promptText,
             uploads,
             cancel,
@@ -565,13 +614,14 @@ std::vector<fs::path> runMultiSourceComposeJob(
 
         cancel.verify();
         std::vector<media::Frame> outFrames{media::Frame{std::move(result), 100}};
+        std::string postProcessWarning;
         if (plugins) {
             nlohmann::json outCtx{
                 {"mode", "multi_source_compose"},
                 {"output", base::wideToUtf8(destOut.wstring())},
                 {"animated", false}
             };
-            plugins->processFramesBatch("output", outCtx, outFrames, cancel);
+            plugins->tryProcessFramesBatch("output", outCtx, outFrames, cancel, postProcessWarning);
         }
 
         cancel.verify();
@@ -579,7 +629,9 @@ std::vector<fs::path> runMultiSourceComposeJob(
         if (onProgress) {
             onProgress(ReplaceProgress{
                 copyIdx + 1, job.copyCount, copyIdx, job.copyCount, 0, -1,
-                "多图共同参考图像生成完成",
+                postProcessWarning.empty()
+                    ? "多图共同参考图像生成完成"
+                    : ("后处理失败，已保留并保存前一步生成结果：" + postProcessWarning),
                 std::make_shared<media::Image>(media::limitImageEdge(outFrames.front().image, 1024))
             });
         }

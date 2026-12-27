@@ -1,6 +1,7 @@
 #include "core/retouch_engine.hpp"
 #include "media/image_ops.hpp"
 #include "media/wic_codec.hpp"
+#include "net/endpoint.hpp"
 #include "base/error.hpp"
 #include "base/fs_io.hpp"
 #include "base/utf8.hpp"
@@ -89,6 +90,21 @@ std::vector<fs::path> runImageRetouchJob(
     if (sourceAnim.frames.empty()) {
         throw Error("无法读取待修图素材像素帧");
     }
+
+    bool isLocalEndpoint = (plugins && plugins->sessionEndpointOverride().has_value());
+    if (!isLocalEndpoint) {
+        try {
+            isLocalEndpoint = net::parseAndValidateUrl(job.provider.baseUrl, true).isLoopback;
+        } catch (...) {
+            isLocalEndpoint = false;
+        }
+    }
+    net::ProviderConfig effectiveProvider = job.provider;
+    effectiveProvider.size = media::resolveAutoSizeForAspect(
+        job.provider.size,
+        sourceAnim.frames.front().image.width,
+        sourceAnim.frames.front().image.height,
+        isLocalEndpoint);
 
     std::vector<net::UploadPart> styleUploads;
     if (!job.stylePaths.empty()) {
@@ -194,9 +210,13 @@ std::vector<fs::path> runImageRetouchJob(
                 onProgress(prog);
             };
 
-            media::Image editedImg = apiClient.editImage(job.provider, prompt, uploads, cancel, previewCb);
-            if (editedImg.width != origFrame.image.width || editedImg.height != origFrame.image.height) {
-                editedImg = media::resizeImage(editedImg, origFrame.image.width, origFrame.image.height);
+            media::Image editedImg = apiClient.editImage(effectiveProvider, prompt, uploads, cancel, previewCb);
+            const bool needsExactOriginalDims =
+                sourceAnim.animated || (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage());
+            if (needsExactOriginalDims &&
+                (editedImg.width != origFrame.image.width || editedImg.height != origFrame.image.height)) {
+                // Proportional aspect-preserving fit (NEVER non-proportional stretch!)
+                editedImg = media::fitImageToSizeProportional(editedImg, origFrame.image.width, origFrame.image.height);
             }
 
             if (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage()) {
@@ -208,8 +228,9 @@ std::vector<fs::path> runImageRetouchJob(
             ++completedGlobal;
         }
 
+        std::string postProcessWarning;
         if (plugins) {
-            plugins->processFramesBatch("output", nlohmann::json{{"workflow", "retouch"}}, outFrames, cancel);
+            plugins->tryProcessFramesBatch("output", nlohmann::json{{"workflow", "retouch"}}, outFrames, cancel, postProcessWarning);
         }
 
         const auto& targetOut = outPaths[static_cast<size_t>(copyIdx)];
@@ -217,6 +238,16 @@ std::vector<fs::path> runImageRetouchJob(
             media::saveGifFile(targetOut, outFrames, sourceAnim.loopCount);
         } else {
             media::savePngFile(targetOut, outFrames[0].image);
+        }
+        if (!postProcessWarning.empty() && onProgress) {
+            ReplaceProgress prog;
+            prog.completedFrames = completedGlobal;
+            prog.totalFrames = grandTotalFrames;
+            prog.currentCopyIndex = copyIdx;
+            prog.totalCopies = copyCount;
+            prog.previewImage = std::make_shared<media::Image>(media::limitImageEdge(outFrames[0].image, 1024));
+            prog.messageUtf8 = "后处理失败，已保留并保存前一步生成结果：" + postProcessWarning;
+            onProgress(prog);
         }
     }
 
