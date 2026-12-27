@@ -221,6 +221,103 @@ void testMediaGifDisposalAndQuantizer(const std::filesystem::path& sandbox) {
         auto outMeta = media::probeMediaMetadata(outPath);
         EXPECT(outMeta.width == 640 && outMeta.height == 360);
     }
+
+    // GIF optimization unit + E2E check:
+    // 1) Sprite sheet compose + scaled return + proportional slice preserves every cell accurately with zero bleed
+    // 2) Near-duplicate frame deduplication merges identical hold frames
+    // 3) 6-frame GIF with 2 duplicate frames converts in ONE single API call when gifSpriteSheet=true!
+    {
+        std::vector<media::Image> cells;
+        const uint8_t colors[6][3] = {
+            {240, 20, 20}, {20, 240, 20}, {20, 20, 240},
+            {240, 240, 20}, {240, 20, 240}, {20, 240, 240}
+        };
+        for (int i = 0; i < 6; ++i) {
+            media::Image img = media::allocateImage(120, 80);
+            for (size_t p = 0; p < img.pixels.size(); p += 4) {
+                img.pixels[p + 0] = colors[i][0];
+                img.pixels[p + 1] = colors[i][1];
+                img.pixels[p + 2] = colors[i][2];
+                img.pixels[p + 3] = 255;
+            }
+            cells.push_back(std::move(img));
+        }
+        auto layout = media::computeSpriteSheetLayout(6, 120, 80, 1536);
+        EXPECT(layout.cols * layout.rows >= 6);
+        media::Image sheet = media::composeSpriteSheet(cells, layout);
+        EXPECT(sheet.width == layout.canvasWidth && sheet.height == layout.canvasHeight);
+
+        // Simulate model returning a slightly different uniform scale of the sheet
+        media::Image scaledSheet = media::resizeImage(sheet, (sheet.width * 3) / 4, (sheet.height * 3) / 4);
+        auto sliced = media::sliceSpriteSheet(scaledSheet, layout, 120, 80);
+        EXPECT(sliced.size() == 6);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT(sliced[static_cast<size_t>(i)].width == 120 && sliced[static_cast<size_t>(i)].height == 80);
+            const uint8_t* mid = sliced[static_cast<size_t>(i)].pixels.data() + (40 * 120 + 60) * 4;
+            EXPECT(std::abs(int(mid[0]) - int(colors[i][0])) < 10);
+            EXPECT(std::abs(int(mid[1]) - int(colors[i][1])) < 10);
+            EXPECT(std::abs(int(mid[2]) - int(colors[i][2])) < 10);
+        }
+
+        // Build 6-frame GIF where frames 0==1 and 2==3 (only 4 unique keyframes!)
+        std::vector<media::Frame> gifFrames;
+        gifFrames.push_back(media::Frame{cells[0], 80});
+        gifFrames.push_back(media::Frame{cells[0], 80}); // duplicate of 0
+        gifFrames.push_back(media::Frame{cells[1], 100});
+        gifFrames.push_back(media::Frame{cells[1], 100}); // duplicate of 2
+        gifFrames.push_back(media::Frame{cells[2], 90});
+        gifFrames.push_back(media::Frame{cells[3], 90});
+
+        auto dedup = media::deduplicateNearIdenticalFrames(gifFrames);
+        EXPECT(dedup.uniqueIndices.size() == 4);
+        EXPECT(dedup.frameToUniqueSlot[0] == dedup.frameToUniqueSlot[1]);
+        EXPECT(dedup.frameToUniqueSlot[2] == dedup.frameToUniqueSlot[3]);
+
+        auto gifInPath = sandbox / L"sprite_src.gif";
+        auto charPath = sandbox / L"sprite_char.png";
+        auto gifOutPath = sandbox / L"sprite_out.gif";
+        media::saveGifFile(gifInPath, gifFrames, uint16_t(0));
+        media::savePngFile(charPath, cells[4]);
+
+        int apiCalls = 0;
+        std::string capturedPrompt;
+        net::WinHttpPool pool;
+        net::OpenAiImageClient mockClient(pool, [&](
+            std::string_view,
+            const net::ProviderConfig&,
+            const nlohmann::json& reqMeta,
+            std::span<const net::UploadPart> uploads,
+            net::CancelToken&,
+            const net::ImagePreviewFn&,
+            base::Bytes& outResp) -> bool {
+            ++apiCalls;
+            capturedPrompt = reqMeta.value("prompt", std::string());
+            // Echo back the uploaded sprite sheet directly!
+            outResp = uploads.front().pngBytes;
+            return true;
+        });
+
+        core::ReplaceTaskConfig cfg;
+        cfg.provider.baseUrl = "http://127.0.0.1:18191/v1";
+        cfg.provider.apiKey = "sk-test";
+        cfg.provider.model = "local-model";
+        cfg.provider.size = "auto";
+        cfg.sourcePath = gifInPath;
+        cfg.characterPath = charPath;
+        cfg.outputPath = gifOutPath;
+        cfg.gifSpriteSheet = true;
+        cfg.gifSheetMaxCells = 9;
+        cfg.gifDedupFrames = true;
+        cfg.allowResume = false;
+
+        net::CancelToken cancel;
+        auto outs = core::runCharacterReplaceJob(cfg, mockClient, nullptr, cancel);
+        EXPECT(outs.size() == 1);
+        EXPECT(apiCalls == 1); // 6-frame GIF converted in ONE single API call!
+        EXPECT(capturedPrompt.find("sprite-sheet grid") != std::string::npos);
+        auto outMeta = media::probeMediaMetadata(gifOutPath);
+        EXPECT(outMeta.animated && outMeta.frameCount == 6 && outMeta.width == 120 && outMeta.height == 80);
+    }
 }
 
 void testNetEndpointsRedactorAndSse() {

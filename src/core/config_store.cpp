@@ -161,6 +161,13 @@ StudioSettings parseStudioSettingsJson(const nlohmann::json& rawData) {
     if (j.contains("allow_resume") && j["allow_resume"].is_boolean()) {
         s.allowResume = j["allow_resume"].get<bool>();
     }
+    if (j.contains("gif_sprite_sheet") && j["gif_sprite_sheet"].is_boolean()) {
+        s.gifSpriteSheet = j["gif_sprite_sheet"].get<bool>();
+    }
+    try { s.gifSheetMaxCells = parseBoundedInt(j, "gif_sheet_max_cells", 9, 2, 16); } catch (...) {}
+    if (j.contains("gif_dedup_frames") && j["gif_dedup_frames"].is_boolean()) {
+        s.gifDedupFrames = j["gif_dedup_frames"].get<bool>();
+    }
     try { s.copyCount = parseBoundedInt(j, "copy_count", 1, 1, 10); } catch (...) {}
 
     if (j.contains("enabled_plugins") && j["enabled_plugins"].is_array()) {
@@ -198,6 +205,9 @@ nlohmann::json serializeStudioSettingsJson(const StudioSettings& s) {
         {"temporal_consistency", s.temporalConsistency},
         {"preserve_text", s.preserveText},
         {"allow_resume", s.allowResume},
+        {"gif_sprite_sheet", s.gifSpriteSheet},
+        {"gif_sheet_max_cells", s.gifSheetMaxCells},
+        {"gif_dedup_frames", s.gifDedupFrames},
         {"copy_count", s.copyCount},
         {"enabled_plugins", s.enabledPlugins},
         {"plugin_signature_policy", sigPolicyString(s.signaturePolicy)},
@@ -406,6 +416,9 @@ ReplaceTaskConfig parseReplaceTaskConfig(const nlohmann::json& doc, const fs::pa
     cfg.temporalConsistency = parseStrictBool(doc, "consistency", true);
     cfg.preserveText = parseStrictBool(doc, "preserve_text", true);
     cfg.allowResume = parseStrictBool(doc, "resume", true);
+    cfg.gifSpriteSheet = parseStrictBool(doc, "sprite_sheet", false);
+    cfg.gifSheetMaxCells = parseBoundedInt(doc, "sheet_cells", 9, 2, 16);
+    cfg.gifDedupFrames = parseStrictBool(doc, "dedup_frames", true);
 
     if (doc.contains("plugins")) {
         if (!doc["plugins"].is_array()) throw Error("配置项 plugins 必须是插件 ID 数组");

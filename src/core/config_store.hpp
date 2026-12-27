@@ -25,6 +25,9 @@ struct StudioSettings {
     bool temporalConsistency = true;
     bool preserveText = true;
     bool allowResume = true;
+    bool gifSpriteSheet = true;     // Merge GIF frames into sprite sheets for 1-shot high consistency & lower API cost
+    int gifSheetMaxCells = 9;       // Max unique frames per sprite sheet (2..16, default 9 = 3x3)
+    bool gifDedupFrames = true;     // Reuse near-identical frames automatically without redundant API calls
     int copyCount = 1;
     std::vector<std::string> enabledPlugins;
     SignaturePolicy signaturePolicy = SignaturePolicy::Disabled;
@@ -46,6 +49,9 @@ struct ReplaceTaskConfig {
     bool temporalConsistency = true;
     bool preserveText = true;
     bool allowResume = true;
+    bool gifSpriteSheet = false;    // Default false in standalone CLI configs for backwards compatibility; GUI enables via StudioSettings
+    int gifSheetMaxCells = 9;
+    bool gifDedupFrames = true;
     std::vector<std::string> enabledPlugins;
     fs::path pluginDir;
 };

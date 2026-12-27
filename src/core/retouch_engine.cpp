@@ -126,106 +126,232 @@ std::vector<fs::path> runImageRetouchJob(
     }
 
     const int frameCount = static_cast<int>(sourceAnim.frames.size());
-    const int grandTotalFrames = frameCount * copyCount;
-    const auto schedule = computeMidpointFrameSchedule(frameCount, sourceAnim.animated && job.temporalConsistency);
+    media::FrameDedupPlan dedupPlan;
+    if (sourceAnim.animated && job.gifDedupFrames && frameCount >= 2) {
+        dedupPlan = media::deduplicateNearIdenticalFrames(sourceAnim.frames);
+    } else {
+        dedupPlan.uniqueIndices.reserve(static_cast<size_t>(frameCount));
+        dedupPlan.frameToUniqueSlot.reserve(static_cast<size_t>(frameCount));
+        for (int i = 0; i < frameCount; ++i) {
+            dedupPlan.uniqueIndices.push_back(i);
+            dedupPlan.frameToUniqueSlot.push_back(i);
+        }
+    }
+    const int uniqueCount = static_cast<int>(dedupPlan.uniqueIndices.size());
+    const int grandTotalFrames = uniqueCount * copyCount;
+    const auto schedule = computeMidpointFrameSchedule(uniqueCount, sourceAnim.animated && job.temporalConsistency);
     int completedGlobal = 0;
+    const bool useSpriteSheet =
+        sourceAnim.animated && job.gifSpriteSheet && uniqueCount >= 2 &&
+        !(job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage());
 
     for (int copyIdx = 0; copyIdx < copyCount; ++copyIdx) {
+        std::vector<media::Image> uniqueOut(static_cast<size_t>(uniqueCount));
+        std::vector<bool> doneFlags(static_cast<size_t>(uniqueCount), false);
+
+        if (useSpriteSheet) {
+            const int maxPerSheet = std::clamp(job.gifSheetMaxCells, 2, 16);
+            const int totalSheets = (uniqueCount + maxPerSheet - 1) / maxPerSheet;
+            const auto& refImg = sourceAnim.frames.front().image;
+            base::Bytes anchorPng, lastTailPng;
+
+            for (int sheetIdx = 0; sheetIdx < totalSheets; ++sheetIdx) {
+                cancel.verify();
+                const int slotStart = sheetIdx * maxPerSheet;
+                const int slotEnd = std::min(uniqueCount, slotStart + maxPerSheet);
+                const int sheetCellCount = slotEnd - slotStart;
+
+                std::vector<media::Image> sheetInputs;
+                sheetInputs.reserve(static_cast<size_t>(sheetCellCount));
+                for (int u = slotStart; u < slotEnd; ++u) {
+                    int fIdx = dedupPlan.uniqueIndices[static_cast<size_t>(u)];
+                    sheetInputs.push_back(media::limitImageEdge(sourceAnim.frames[static_cast<size_t>(fIdx)].image, 2048));
+                }
+                media::SpriteSheetLayout layout = media::computeSpriteSheetLayout(
+                    sheetInputs.size(), refImg.width, refImg.height, 2048);
+                media::Image spriteInput = media::composeSpriteSheet(sheetInputs, layout);
+
+                std::vector<net::UploadPart> uploads;
+                uploads.push_back(net::UploadPart{"source_sheet.png", media::encodePng(spriteInput)});
+                uploads.insert(uploads.end(), styleUploads.begin(), styleUploads.end());
+
+                size_t anchorRefCount = 0;
+                if (job.temporalConsistency && sheetIdx > 0) {
+                    if (!anchorPng.empty()) {
+                        uploads.push_back(net::UploadPart{"retouched_anchor_1.png", anchorPng});
+                        ++anchorRefCount;
+                    }
+                    if (!lastTailPng.empty() && lastTailPng != anchorPng) {
+                        uploads.push_back(net::UploadPart{"retouched_prev.png", lastTailPng});
+                        ++anchorRefCount;
+                    }
+                }
+
+                SpriteSheetRetouchPromptSpec spSpec;
+                spSpec.cols = layout.cols;
+                spSpec.rows = layout.rows;
+                spSpec.activeCells = layout.activeCells;
+                spSpec.sheetIndex = sheetIdx;
+                spSpec.totalSheets = totalSheets;
+                spSpec.styleCount = styleUploads.size();
+                spSpec.anchorRefCount = anchorRefCount;
+                spSpec.preserveText = job.preserveText;
+                spSpec.userInstruction = cleanInstruction;
+                std::string prompt = buildSpriteSheetRetouchPrompt(spSpec);
+                if (plugins) {
+                    prompt = plugins->transformPrompt(
+                        nlohmann::json{{"workflow", "retouch_sprite_sheet"}, {"sheet_index", sheetIdx}}, prompt);
+                }
+
+                net::ProviderConfig sheetProvider = job.provider;
+                sheetProvider.size = media::resolveAutoSizeForAspect(
+                    job.provider.size, layout.canvasWidth, layout.canvasHeight, isLocalEndpoint);
+
+                if (onProgress) {
+                    ReplaceProgress prog;
+                    prog.completedFrames = completedGlobal;
+                    prog.totalFrames = grandTotalFrames;
+                    prog.currentCopyIndex = copyIdx;
+                    prog.totalCopies = copyCount;
+                    prog.activeFrameIndex = slotStart;
+                    prog.messageUtf8 = "动图拼图修图：正在一次处理第 " + std::to_string(sheetIdx + 1) +
+                                       " / " + std::to_string(totalSheets) + " 页（" +
+                                       std::to_string(sheetCellCount) + " 帧）…";
+                    onProgress(prog);
+                }
+
+                auto previewCb = [&](const media::Image& previewImg, int partialIdx) {
+                    if (!onProgress) return;
+                    ReplaceProgress prog;
+                    prog.completedFrames = completedGlobal;
+                    prog.totalFrames = grandTotalFrames;
+                    prog.currentCopyIndex = copyIdx;
+                    prog.totalCopies = copyCount;
+                    prog.activeFrameIndex = slotStart;
+                    prog.partialPreviewIndex = partialIdx;
+                    prog.previewImage = std::make_shared<media::Image>(previewImg);
+                    prog.messageUtf8 = "正在接收动图精灵图实时预览…";
+                    onProgress(prog);
+                };
+
+                media::Image editedSheet = apiClient.editImage(sheetProvider, prompt, uploads, cancel, previewCb);
+                auto sliced = media::sliceSpriteSheet(editedSheet, layout, refImg.width, refImg.height);
+                for (int k = 0; k < sheetCellCount; ++k) {
+                    uniqueOut[static_cast<size_t>(slotStart + k)] = std::move(sliced[static_cast<size_t>(k)]);
+                    doneFlags[static_cast<size_t>(slotStart + k)] = true;
+                }
+                if (sheetIdx == 0 && !uniqueOut[0].empty()) {
+                    anchorPng = media::encodePng(media::limitImageEdge(uniqueOut[0], 1024));
+                }
+                if (slotEnd > slotStart && !uniqueOut[static_cast<size_t>(slotEnd - 1)].empty()) {
+                    lastTailPng = media::encodePng(media::limitImageEdge(uniqueOut[static_cast<size_t>(slotEnd - 1)], 1024));
+                }
+                completedGlobal += sheetCellCount;
+            }
+        } else {
+            for (int uniqueSlot : schedule) {
+                cancel.verify();
+                int frameIdx = dedupPlan.uniqueIndices[static_cast<size_t>(uniqueSlot)];
+                const auto& origFrame = sourceAnim.frames[static_cast<size_t>(frameIdx)];
+
+                if (onProgress) {
+                    ReplaceProgress prog;
+                    prog.completedFrames = completedGlobal;
+                    prog.totalFrames = grandTotalFrames;
+                    prog.currentCopyIndex = copyIdx;
+                    prog.totalCopies = copyCount;
+                    prog.activeFrameIndex = frameIdx;
+                    prog.messageUtf8 = sourceAnim.animated
+                        ? ("正在修图第 " + std::to_string(uniqueSlot + 1) + " / " + std::to_string(uniqueCount) + " 关键帧…")
+                        : (job.mode == RetouchMode::RegionRedraw ? "正在执行局部区域精修…" : "正在按提示词执行智能修图…");
+                    onProgress(prog);
+                }
+
+                std::vector<net::UploadPart> uploads;
+                uploads.push_back(net::UploadPart{
+                    "source_frame.png",
+                    media::encodePng(media::limitImageEdge(origFrame.image, 2048))
+                });
+                uploads.insert(uploads.end(), styleUploads.begin(), styleUploads.end());
+
+                std::vector<int> neighbors;
+                bool includeFirstAnchor = false;
+                if (sourceAnim.animated && job.temporalConsistency) {
+                    neighbors = pickCompletedNeighbors(uniqueSlot, doneFlags);
+                    for (int nb : neighbors) {
+                        uploads.push_back(net::UploadPart{
+                            "retouched_neighbor_" + std::to_string(nb + 1) + ".png",
+                            media::encodePng(media::limitImageEdge(uniqueOut[static_cast<size_t>(nb)], 1024))
+                        });
+                    }
+                    if (uniqueSlot != 0 && doneFlags[0] &&
+                        std::find(neighbors.begin(), neighbors.end(), 0) == neighbors.end()) {
+                        includeFirstAnchor = true;
+                        uploads.push_back(net::UploadPart{
+                            "retouched_anchor_1.png",
+                            media::encodePng(media::limitImageEdge(uniqueOut[0], 1024))
+                        });
+                    }
+                }
+
+                RetouchPromptSpec pspec;
+                pspec.mode = job.mode;
+                pspec.region = job.region;
+                pspec.styleCount = styleUploads.size();
+                pspec.preserveText = job.preserveText;
+                pspec.animated = sourceAnim.animated;
+                pspec.frameIndex = uniqueSlot;
+                pspec.totalFrames = uniqueCount;
+                pspec.hasFirstFrameAnchor = includeFirstAnchor;
+                pspec.temporalNeighbors = neighbors;
+                pspec.userInstruction = cleanInstruction;
+
+                std::string prompt = buildImageRetouchPrompt(pspec);
+                if (plugins) {
+                    prompt = plugins->transformPrompt(
+                        nlohmann::json{{"workflow", "retouch"}, {"frame_index", frameIdx}}, prompt);
+                }
+
+                auto previewCb = [&](const media::Image& previewImg, int partialIdx) {
+                    if (!onProgress) return;
+                    ReplaceProgress prog;
+                    prog.completedFrames = completedGlobal;
+                    prog.totalFrames = grandTotalFrames;
+                    prog.currentCopyIndex = copyIdx;
+                    prog.totalCopies = copyCount;
+                    prog.activeFrameIndex = frameIdx;
+                    prog.partialPreviewIndex = partialIdx;
+                    prog.previewImage = std::make_shared<media::Image>(previewImg);
+                    prog.messageUtf8 = "正在接收实时修图预览…";
+                    onProgress(prog);
+                };
+
+                media::Image editedImg = apiClient.editImage(effectiveProvider, prompt, uploads, cancel, previewCb);
+                const bool needsExactOriginalDims =
+                    sourceAnim.animated || (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage());
+                if (needsExactOriginalDims &&
+                    (editedImg.width != origFrame.image.width || editedImg.height != origFrame.image.height)) {
+                    // Proportional aspect-preserving fit (NEVER non-proportional stretch!)
+                    editedImg = media::fitImageToSizeProportional(editedImg, origFrame.image.width, origFrame.image.height);
+                }
+
+                if (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage()) {
+                    editedImg = media::preserveRegionOutside(origFrame.image, editedImg, job.region);
+                }
+
+                uniqueOut[static_cast<size_t>(uniqueSlot)] = std::move(editedImg);
+                doneFlags[static_cast<size_t>(uniqueSlot)] = true;
+                ++completedGlobal;
+            }
+        }
+
         std::vector<media::Frame> outFrames(static_cast<size_t>(frameCount));
-        std::vector<bool> doneFlags(static_cast<size_t>(frameCount), false);
-
-        for (int frameIdx : schedule) {
-            cancel.verify();
-            const auto& origFrame = sourceAnim.frames[static_cast<size_t>(frameIdx)];
-
-            if (onProgress) {
-                ReplaceProgress prog;
-                prog.completedFrames = completedGlobal;
-                prog.totalFrames = grandTotalFrames;
-                prog.currentCopyIndex = copyIdx;
-                prog.totalCopies = copyCount;
-                prog.activeFrameIndex = frameIdx;
-                prog.messageUtf8 = sourceAnim.animated
-                    ? ("正在修图第 " + std::to_string(frameIdx + 1) + " / " + std::to_string(frameCount) + " 帧…")
-                    : (job.mode == RetouchMode::RegionRedraw ? "正在执行局部区域精修…" : "正在按提示词执行智能修图…");
-                onProgress(prog);
-            }
-
-            std::vector<net::UploadPart> uploads;
-            uploads.push_back(net::UploadPart{
-                "source_frame.png",
-                media::encodePng(media::limitImageEdge(origFrame.image, 2048))
-            });
-            uploads.insert(uploads.end(), styleUploads.begin(), styleUploads.end());
-
-            std::vector<int> neighbors;
-            bool includeFirstAnchor = false;
-            if (sourceAnim.animated && job.temporalConsistency) {
-                neighbors = pickCompletedNeighbors(frameIdx, doneFlags);
-                for (int nb : neighbors) {
-                    uploads.push_back(net::UploadPart{
-                        "retouched_neighbor_" + std::to_string(nb + 1) + ".png",
-                        media::encodePng(media::limitImageEdge(outFrames[static_cast<size_t>(nb)].image, 1024))
-                    });
-                }
-                if (frameIdx != 0 && doneFlags[0] &&
-                    std::find(neighbors.begin(), neighbors.end(), 0) == neighbors.end()) {
-                    includeFirstAnchor = true;
-                    uploads.push_back(net::UploadPart{
-                        "retouched_anchor_1.png",
-                        media::encodePng(media::limitImageEdge(outFrames[0].image, 1024))
-                    });
-                }
-            }
-
-            RetouchPromptSpec pspec;
-            pspec.mode = job.mode;
-            pspec.region = job.region;
-            pspec.styleCount = styleUploads.size();
-            pspec.preserveText = job.preserveText;
-            pspec.animated = sourceAnim.animated;
-            pspec.frameIndex = frameIdx;
-            pspec.totalFrames = frameCount;
-            pspec.hasFirstFrameAnchor = includeFirstAnchor;
-            pspec.temporalNeighbors = neighbors;
-            pspec.userInstruction = cleanInstruction;
-
-            std::string prompt = buildImageRetouchPrompt(pspec);
-            if (plugins) {
-                prompt = plugins->transformPrompt(
-                    nlohmann::json{{"workflow", "retouch"}, {"frame_index", frameIdx}}, prompt);
-            }
-
-            auto previewCb = [&](const media::Image& previewImg, int partialIdx) {
-                if (!onProgress) return;
-                ReplaceProgress prog;
-                prog.completedFrames = completedGlobal;
-                prog.totalFrames = grandTotalFrames;
-                prog.currentCopyIndex = copyIdx;
-                prog.totalCopies = copyCount;
-                prog.activeFrameIndex = frameIdx;
-                prog.partialPreviewIndex = partialIdx;
-                prog.previewImage = std::make_shared<media::Image>(previewImg);
-                prog.messageUtf8 = "正在接收实时修图预览…";
-                onProgress(prog);
+        for (int fIdx = 0; fIdx < frameCount; ++fIdx) {
+            int slot = dedupPlan.frameToUniqueSlot[static_cast<size_t>(fIdx)];
+            outFrames[static_cast<size_t>(fIdx)] = media::Frame{
+                uniqueOut[static_cast<size_t>(slot)],
+                sourceAnim.frames[static_cast<size_t>(fIdx)].delayMs
             };
-
-            media::Image editedImg = apiClient.editImage(effectiveProvider, prompt, uploads, cancel, previewCb);
-            const bool needsExactOriginalDims =
-                sourceAnim.animated || (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage());
-            if (needsExactOriginalDims &&
-                (editedImg.width != origFrame.image.width || editedImg.height != origFrame.image.height)) {
-                // Proportional aspect-preserving fit (NEVER non-proportional stretch!)
-                editedImg = media::fitImageToSizeProportional(editedImg, origFrame.image.width, origFrame.image.height);
-            }
-
-            if (job.mode == RetouchMode::RegionRedraw && !job.region.isFullImage()) {
-                editedImg = media::preserveRegionOutside(origFrame.image, editedImg, job.region);
-            }
-
-            outFrames[static_cast<size_t>(frameIdx)] = media::Frame{std::move(editedImg), origFrame.delayMs};
-            doneFlags[static_cast<size_t>(frameIdx)] = true;
-            ++completedGlobal;
         }
 
         std::string postProcessWarning;

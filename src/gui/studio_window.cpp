@@ -74,6 +74,9 @@ enum MainControlId : int {
     IdConsistencyCheck   = 1053,
     IdPreserveTextCheck  = 1054,
     IdResumeCheck        = 1055,
+    IdSpriteSheetCheck   = 1056,
+    IdSheetCellsEdit     = 1057,
+    IdDedupFramesCheck   = 1058,
     IdManagePluginsBtn   = 1060,
     IdOpenBuiltinDrawBtn = 1061,
     IdOpenBuiltinRetouch = 1062,
@@ -290,6 +293,7 @@ struct StudioAppWindow {
     HWND lblCopies = nullptr, copyCountEdit = nullptr;
     HWND lblStride = nullptr, strideEdit = nullptr, lblMaxFrames = nullptr, maxFramesEdit = nullptr;
     HWND consistencyCheck = nullptr, preserveTextCheck = nullptr, resumeCheck = nullptr;
+    HWND spriteSheetCheck = nullptr, lblSheetCells = nullptr, sheetCellsEdit = nullptr, dedupFramesCheck = nullptr;
     HWND activeFiltersLabel = nullptr, logEdit = nullptr;
 
     std::mutex eventMutex;
@@ -501,6 +505,9 @@ struct StudioAppWindow {
         st.temporalConsistency = uikit::isChecked(consistencyCheck);
         st.preserveText = uikit::isChecked(preserveTextCheck);
         st.allowResume = uikit::isChecked(resumeCheck);
+        st.gifSpriteSheet = uikit::isChecked(spriteSheetCheck);
+        st.gifSheetMaxCells = uikit::parseBoundedInt(sheetCellsEdit, "每页拼图帧数", 2, 16);
+        st.gifDedupFrames = uikit::isChecked(dedupFramesCheck);
 
         session->setCharacterCrop(characterCanvas.cropRect());
         session->setInstruction(uikit::getTextUtf8(instructionEdit));
@@ -839,7 +846,12 @@ struct StudioAppWindow {
         batch.move(consistencyCheck,  rightX, ry, halfW, d.px(22));
         batch.move(preserveTextCheck, rightX + halfW + d.px(8), ry, halfW, d.px(22));
         ry += d.px(24);
-        batch.move(resumeCheck, rightX, ry, rightW, d.px(22));
+        batch.move(spriteSheetCheck,  rightX, ry, rightW - d.px(96), d.px(22));
+        batch.move(lblSheetCells,     rightX + rightW - d.px(92), ry + d.px(2), d.px(44), d.px(20));
+        batch.move(sheetCellsEdit,    rightX + rightW - d.px(46), ry - d.px(1), d.px(46), d.px(24));
+        ry += d.px(26);
+        batch.move(dedupFramesCheck,  rightX, ry, halfW, d.px(22));
+        batch.move(resumeCheck,       rightX + halfW + d.px(8), ry, halfW, d.px(22));
         ry += d.px(28);
 
         batch.move(activeFiltersLabel, rightX, ry, rightW, d.px(22));
@@ -1019,7 +1031,14 @@ struct StudioAppWindow {
         uikit::setChecked(consistencyCheck, settings.temporalConsistency);
         preserveTextCheck = mkBtn(L"保留原图已有文字", IdPreserveTextCheck, BS_AUTOCHECKBOX);
         uikit::setChecked(preserveTextCheck, settings.preserveText);
-        resumeCheck       = mkBtn(L"动图中断后保留进度（支持续传）", IdResumeCheck, BS_AUTOCHECKBOX);
+        spriteSheetCheck  = mkBtn(L"GIF 拼图合并转换（省流+高一致）", IdSpriteSheetCheck, BS_AUTOCHECKBOX);
+        uikit::setChecked(spriteSheetCheck, settings.gifSpriteSheet);
+        lblSheetCells     = mkLabel(L"格/页");
+        sheetCellsEdit    = mkEdit(IdSheetCellsEdit, ES_NUMBER);
+        uikit::setTextUtf8(sheetCellsEdit, std::to_string(settings.gifSheetMaxCells));
+        dedupFramesCheck  = mkBtn(L"动图重复帧智能复用", IdDedupFramesCheck, BS_AUTOCHECKBOX);
+        uikit::setChecked(dedupFramesCheck, settings.gifDedupFrames);
+        resumeCheck       = mkBtn(L"动图断点续传", IdResumeCheck, BS_AUTOCHECKBOX);
         uikit::setChecked(resumeCheck, settings.allowResume);
 
         activeFiltersLabel = mkLabel(L"图像增强滤镜：未启用");

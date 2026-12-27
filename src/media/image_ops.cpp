@@ -183,6 +183,197 @@ std::string resolveAutoSizeForAspect(
     return std::to_string(outW) + "x" + std::to_string(outH);
 }
 
+SpriteSheetLayout computeSpriteSheetLayout(
+    size_t frameCount,
+    uint32_t frameWidth,
+    uint32_t frameHeight,
+    uint32_t maxCanvasEdge) {
+    if (frameCount == 0 || frameWidth == 0 || frameHeight == 0) {
+        throw Error("无效的精灵图拼图参数");
+    }
+    uint32_t bestCols = 1;
+    uint32_t bestRows = static_cast<uint32_t>(frameCount);
+    double bestScore = 1e18;
+    const double cellAspect = static_cast<double>(frameWidth) / static_cast<double>(frameHeight);
+
+    for (uint32_t c = 1; c <= static_cast<uint32_t>(frameCount); ++c) {
+        uint32_t r = static_cast<uint32_t>((frameCount + c - 1) / c);
+        double gridAspect = (static_cast<double>(c) * cellAspect) / static_cast<double>(r);
+        double aspectPenalty = std::abs(std::log(std::max(gridAspect, 1e-6)));
+        uint32_t emptySlots = c * r - static_cast<uint32_t>(frameCount);
+        double score = aspectPenalty + 0.08 * static_cast<double>(emptySlots);
+        if (score < bestScore) {
+            bestScore = score;
+            bestCols = c;
+            bestRows = r;
+        }
+    }
+
+    // Pick crisp cell dimensions keeping exact frame aspect ratio inside maxCanvasEdge
+    uint32_t gutter = 8;
+    uint32_t availW = (maxCanvasEdge > (bestCols + 1) * gutter) ? (maxCanvasEdge - (bestCols + 1) * gutter) : maxCanvasEdge;
+    uint32_t availH = (maxCanvasEdge > (bestRows + 1) * gutter) ? (maxCanvasEdge - (bestRows + 1) * gutter) : maxCanvasEdge;
+    double maxScaleW = static_cast<double>(availW) / static_cast<double>(bestCols * frameWidth);
+    double maxScaleH = static_cast<double>(availH) / static_cast<double>(bestRows * frameHeight);
+    // Do not needlessly blow up tiny memes beyond 2x per cell; keep rich resolution (~384-512px per cell) when possible
+    double desiredMinCell = 384.0;
+    double scaleToDesired = desiredMinCell / static_cast<double>(std::max(frameWidth, frameHeight));
+    double scale = std::min({maxScaleW, maxScaleH, std::max(1.0, scaleToDesired)});
+    scale = std::min(scale, std::min(maxScaleW, maxScaleH));
+
+    uint32_t cellW = std::max<uint32_t>(32u, static_cast<uint32_t>(std::lround(frameWidth * scale)));
+    uint32_t cellH = std::max<uint32_t>(32u, static_cast<uint32_t>(std::lround(frameHeight * scale)));
+    // Make gutter proportional (~2% of shorter cell side, even, clamped to 4..16 px)
+    uint32_t minCellSide = std::min(cellW, cellH);
+    gutter = std::clamp<uint32_t>((minCellSide / 48u) * 2u, 4u, 16u);
+
+    uint32_t canvasW = bestCols * cellW + (bestCols + 1) * gutter;
+    uint32_t canvasH = bestRows * cellH + (bestRows + 1) * gutter;
+    if (std::max(canvasW, canvasH) > maxCanvasEdge) {
+        double shrink = static_cast<double>(maxCanvasEdge - (std::max(bestCols, bestRows) + 1) * gutter) /
+                        static_cast<double>(std::max(bestCols * cellW, bestRows * cellH));
+        cellW = std::max<uint32_t>(16u, static_cast<uint32_t>(std::floor(cellW * shrink)));
+        cellH = std::max<uint32_t>(16u, static_cast<uint32_t>(std::floor(cellH * shrink)));
+        canvasW = bestCols * cellW + (bestCols + 1) * gutter;
+        canvasH = bestRows * cellH + (bestRows + 1) * gutter;
+    }
+
+    return SpriteSheetLayout{bestCols, bestRows, cellW, cellH, gutter, canvasW, canvasH, frameCount};
+}
+
+Image composeSpriteSheet(std::span<const Image> frames, const SpriteSheetLayout& layout) {
+    if (frames.empty() || frames.size() != layout.activeCells || layout.canvasWidth == 0 || layout.canvasHeight == 0) {
+        throw Error("精灵图拼图输入帧数与布局不匹配");
+    }
+    Image canvas = allocateImage(layout.canvasWidth, layout.canvasHeight);
+
+    // Fill neutral light-gray gutter background (BGRA: 242, 242, 242, 255)
+    for (size_t i = 0; i < canvas.pixels.size(); i += 4) {
+        canvas.pixels[i + 0] = 242;
+        canvas.pixels[i + 1] = 242;
+        canvas.pixels[i + 2] = 242;
+        canvas.pixels[i + 3] = 255;
+    }
+
+    auto drawLinePixel = [&](uint32_t x, uint32_t y) {
+        if (x >= canvas.width || y >= canvas.height) return;
+        uint8_t* p = canvas.pixels.data() + (static_cast<size_t>(y) * canvas.width + x) * 4;
+        p[0] = 176; p[1] = 176; p[2] = 176; p[3] = 255;
+    };
+
+    // Draw crisp 2px grid divider lines centered inside gutters so models strictly respect cell boundaries
+    for (uint32_t c = 1; c < layout.cols; ++c) {
+        uint32_t gx = c * (layout.cellWidth + layout.gutterPx) + layout.gutterPx / 2;
+        for (uint32_t y = 0; y < canvas.height; ++y) {
+            drawLinePixel(gx > 0 ? gx - 1 : 0, y);
+            drawLinePixel(gx, y);
+        }
+    }
+    for (uint32_t r = 1; r < layout.rows; ++r) {
+        uint32_t gy = r * (layout.cellHeight + layout.gutterPx) + layout.gutterPx / 2;
+        for (uint32_t x = 0; x < canvas.width; ++x) {
+            drawLinePixel(x, gy > 0 ? gy - 1 : 0);
+            drawLinePixel(x, gy);
+        }
+    }
+
+    for (size_t idx = 0; idx < frames.size(); ++idx) {
+        uint32_t col = static_cast<uint32_t>(idx % layout.cols);
+        uint32_t row = static_cast<uint32_t>(idx / layout.cols);
+        uint32_t dstX = layout.gutterPx + col * (layout.cellWidth + layout.gutterPx);
+        uint32_t dstY = layout.gutterPx + row * (layout.cellHeight + layout.gutterPx);
+
+        Image cellImg = fitImageToSizeProportional(frames[idx], layout.cellWidth, layout.cellHeight);
+        for (uint32_t y = 0; y < layout.cellHeight; ++y) {
+            std::memcpy(
+                canvas.pixels.data() + (static_cast<size_t>(dstY + y) * canvas.width + dstX) * 4,
+                cellImg.pixels.data() + static_cast<size_t>(y) * cellImg.stride(),
+                static_cast<size_t>(layout.cellWidth) * 4);
+        }
+    }
+    return canvas;
+}
+
+std::vector<Image> sliceSpriteSheet(
+    const Image& sheet,
+    const SpriteSheetLayout& layout,
+    uint32_t outputFrameWidth,
+    uint32_t outputFrameHeight) {
+    if (sheet.empty() || layout.activeCells == 0 || outputFrameWidth == 0 || outputFrameHeight == 0) {
+        throw Error("无法切分空的精灵图结果");
+    }
+    // Align model output to the exact sprite sheet coordinate system WITHOUT non-proportional stretching
+    Image aligned = fitImageToSizeProportional(sheet, layout.canvasWidth, layout.canvasHeight);
+
+    // Small safety inset (~1.5% of cell edge) trims any 1-2px gutter bleed along grid borders
+    uint32_t insetX = (layout.cellWidth >= 64) ? std::clamp<uint32_t>(layout.cellWidth / 64u, 1u, 4u) : 0u;
+    uint32_t insetY = (layout.cellHeight >= 64) ? std::clamp<uint32_t>(layout.cellHeight / 64u, 1u, 4u) : 0u;
+    if (layout.cellWidth <= insetX * 2 + 4) insetX = 0;
+    if (layout.cellHeight <= insetY * 2 + 4) insetY = 0;
+
+    std::vector<Image> out;
+    out.reserve(layout.activeCells);
+    for (size_t idx = 0; idx < layout.activeCells; ++idx) {
+        uint32_t col = static_cast<uint32_t>(idx % layout.cols);
+        uint32_t row = static_cast<uint32_t>(idx / layout.cols);
+        uint32_t srcX = layout.gutterPx + col * (layout.cellWidth + layout.gutterPx) + insetX;
+        uint32_t srcY = layout.gutterPx + row * (layout.cellHeight + layout.gutterPx) + insetY;
+        uint32_t cropW = layout.cellWidth - insetX * 2;
+        uint32_t cropH = layout.cellHeight - insetY * 2;
+
+        Image cell = allocateImage(cropW, cropH);
+        for (uint32_t y = 0; y < cropH; ++y) {
+            std::memcpy(
+                cell.pixels.data() + static_cast<size_t>(y) * cropW * 4,
+                aligned.pixels.data() + (static_cast<size_t>(srcY + y) * aligned.width + srcX) * 4,
+                static_cast<size_t>(cropW) * 4);
+        }
+        out.push_back(fitImageToSizeProportional(cell, outputFrameWidth, outputFrameHeight));
+    }
+    return out;
+}
+
+FrameDedupPlan deduplicateNearIdenticalFrames(std::span<const Frame> frames, double madThreshold) {
+    FrameDedupPlan plan;
+    plan.frameToUniqueSlot.resize(frames.size(), 0);
+    if (frames.empty()) return plan;
+
+    // 16x16 BGRA thumbnails for fast, sensitive perceptual comparison
+    std::vector<Image> uniqueThumbs;
+    uniqueThumbs.reserve(frames.size());
+    plan.uniqueIndices.reserve(frames.size());
+
+    for (size_t i = 0; i < frames.size(); ++i) {
+        Image thumb = resizeImage(frames[i].image, 16, 16);
+        int matchedSlot = -1;
+        for (size_t u = 0; u < uniqueThumbs.size(); ++u) {
+            const auto& ref = uniqueThumbs[u].pixels;
+            const auto& cur = thumb.pixels;
+            uint64_t sumDiff = 0;
+            uint32_t maxChanDiff = 0;
+            for (size_t k = 0; k < cur.size(); ++k) {
+                uint32_t d = (cur[k] > ref[k]) ? (cur[k] - ref[k]) : (ref[k] - cur[k]);
+                sumDiff += d;
+                if (d > maxChanDiff) maxChanDiff = d;
+            }
+            double mad = static_cast<double>(sumDiff) / static_cast<double>(cur.size());
+            if (mad <= madThreshold && maxChanDiff <= 18u) {
+                matchedSlot = static_cast<int>(u);
+                break;
+            }
+        }
+        if (matchedSlot >= 0) {
+            plan.frameToUniqueSlot[i] = matchedSlot;
+        } else {
+            int newSlot = static_cast<int>(plan.uniqueIndices.size());
+            plan.uniqueIndices.push_back(static_cast<int>(i));
+            uniqueThumbs.push_back(std::move(thumb));
+            plan.frameToUniqueSlot[i] = newSlot;
+        }
+    }
+    return plan;
+}
+
 Image limitImageEdge(const Image& src, uint32_t maxEdge) {
     if (src.empty()) {
         throw Error("无法限制空图像尺寸");

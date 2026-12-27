@@ -98,7 +98,7 @@ void runSingleReplaceCopy(
     // Build deterministic manifest for resume cache inside %LOCALAPPDATA%\MemeStudio\cache\jobs\<hash>
     // (Zero .memestudio companion folders next to user output files!)
     nlohmann::json manifest{
-        {"schema", 4},
+        {"schema", 5},
         {"source_sha256", sourceDigest},
         {"identity_sha256", identityDigest},
         {"style_sha256", styleDigests},
@@ -115,6 +115,9 @@ void runSingleReplaceCopy(
         {"total_frames", totalOutFrames},
         {"preserve_text", job.preserveText},
         {"consistency", job.temporalConsistency},
+        {"sprite_sheet", job.gifSpriteSheet && sourceAnim.animated},
+        {"sheet_cells", std::clamp(job.gifSheetMaxCells, 2, 16)},
+        {"dedup_frames", job.gifDedupFrames && sourceAnim.animated},
         {"instruction", job.instruction},
         {"copy_index", copyIndex}
     };
@@ -145,152 +148,356 @@ void runSingleReplaceCopy(
         plugins->processFramesBatch("input", inputCtx, preparedInputs, cancel);
     }
 
-    std::vector<int> schedule = computeMidpointFrameSchedule(
-        totalOutFrames, sourceAnim.animated && job.temporalConsistency);
-    if (sourceAnim.animated && job.temporalConsistency && totalOutFrames > 2 && report) {
-        report(ReplaceProgress{0, totalOutFrames, copyIndex, job.copyCount, -1, -1,
-                               "多帧连贯模式：优先生成首尾与关键帧，再插值中间帧", nullptr});
+    // Deduplicate near-identical frames for animated GIFs (zero redundant API calls + eliminates hold-frame flicker!)
+    media::FrameDedupPlan dedupPlan;
+    if (sourceAnim.animated && job.gifDedupFrames && totalOutFrames >= 2) {
+        dedupPlan = media::deduplicateNearIdenticalFrames(preparedInputs);
+        if (static_cast<int>(dedupPlan.uniqueIndices.size()) < totalOutFrames && report) {
+            report(ReplaceProgress{
+                0, totalOutFrames, copyIndex, job.copyCount, -1, -1,
+                "动图智能去重：" + std::to_string(totalOutFrames) + " 帧合并为 " +
+                std::to_string(dedupPlan.uniqueIndices.size()) + " 个唯一关键帧",
+                nullptr});
+        }
+    } else {
+        dedupPlan.uniqueIndices.reserve(static_cast<size_t>(totalOutFrames));
+        dedupPlan.frameToUniqueSlot.reserve(static_cast<size_t>(totalOutFrames));
+        for (int i = 0; i < totalOutFrames; ++i) {
+            dedupPlan.uniqueIndices.push_back(i);
+            dedupPlan.frameToUniqueSlot.push_back(i);
+        }
     }
 
-    std::vector<media::Frame> generated(static_cast<size_t>(totalOutFrames));
+    const int uniqueCount = static_cast<int>(dedupPlan.uniqueIndices.size());
+    std::vector<media::Image> uniqueResults(static_cast<size_t>(uniqueCount));
     base::Bytes anchorPng;
     int completedCount = 0;
 
-    for (int frameIdx : schedule) {
-        cancel.verify();
-        int srcIdx = frameIdx * stride;
-        const auto& origFrameImg = sourceAnim.frames[static_cast<size_t>(srcIdx)].image;
+    const bool useSpriteSheet = sourceAnim.animated && job.gifSpriteSheet && uniqueCount >= 2;
+    if (useSpriteSheet) {
+        const int maxPerSheet = std::clamp(job.gifSheetMaxCells, 2, 16);
+        const int totalSheets = (uniqueCount + maxPerSheet - 1) / maxPerSheet;
+        const auto& refOrigImg = sourceAnim.frames.front().image;
+        const bool isLocal = isLocalInferenceTarget(job.provider, plugins);
+        base::Bytes lastSheetTailPng;
 
-        std::wostringstream frameFile;
-        frameFile << L"frame_" << std::setw(5) << std::setfill(L'0') << frameIdx << L".png";
-        fs::path cachedFramePath = cacheDir / frameFile.str();
+        for (int sheetIdx = 0; sheetIdx < totalSheets; ++sheetIdx) {
+            cancel.verify();
+            const int slotStart = sheetIdx * maxPerSheet;
+            const int slotEnd = std::min(uniqueCount, slotStart + maxPerSheet);
+            const int sheetCellCount = slotEnd - slotStart;
 
-        media::Image frameResult;
-        if (job.allowResume) {
-            std::error_code ec;
-            if (fs::exists(cachedFramePath, ec)) {
-                try {
-                    media::Image cached = media::decodeFirstFrame(cachedFramePath);
-                    if (!cached.empty() &&
-                        (!sourceAnim.animated || (cached.width == origFrameImg.width && cached.height == origFrameImg.height))) {
-                        frameResult = std::move(cached);
+            // Check resume cache for all unique slots on this sheet
+            bool allCached = job.allowResume;
+            if (allCached) {
+                for (int u = slotStart; u < slotEnd; ++u) {
+                    int logicalIdx = dedupPlan.uniqueIndices[static_cast<size_t>(u)];
+                    std::wostringstream frameFile;
+                    frameFile << L"frame_" << std::setw(5) << std::setfill(L'0') << logicalIdx << L".png";
+                    fs::path cachedPath = cacheDir / frameFile.str();
+                    std::error_code ec;
+                    if (!fs::exists(cachedPath, ec)) {
+                        allCached = false;
+                        break;
                     }
-                } catch (...) {
-                    frameResult = {};
+                    try {
+                        media::Image cImg = media::decodeFirstFrame(cachedPath);
+                        if (cImg.width != refOrigImg.width || cImg.height != refOrigImg.height) {
+                            allCached = false;
+                            break;
+                        }
+                        uniqueResults[static_cast<size_t>(u)] = std::move(cImg);
+                    } catch (...) {
+                        allCached = false;
+                        break;
+                    }
                 }
             }
-        }
 
-        if (frameResult.empty()) {
-            std::vector<net::UploadPart> uploads;
-            uploads.push_back(net::UploadPart{"source", media::encodePng(preparedInputs[static_cast<size_t>(frameIdx)].image)});
-            uploads.insert(uploads.end(), staticRefs.begin(), staticRefs.end());
+            if (!allCached) {
+                std::vector<media::Image> sheetInputs;
+                sheetInputs.reserve(static_cast<size_t>(sheetCellCount));
+                for (int u = slotStart; u < slotEnd; ++u) {
+                    int logicalIdx = dedupPlan.uniqueIndices[static_cast<size_t>(u)];
+                    sheetInputs.push_back(preparedInputs[static_cast<size_t>(logicalIdx)].image);
+                }
+                media::SpriteSheetLayout layout = media::computeSpriteSheetLayout(
+                    sheetInputs.size(), refOrigImg.width, refOrigImg.height, 2048);
+                media::Image spriteInput = media::composeSpriteSheet(sheetInputs, layout);
 
-            bool useAnchor = sourceAnim.animated && job.temporalConsistency && !anchorPng.empty() && frameIdx != 0;
-            std::vector<int> neighbors;
-            if (sourceAnim.animated && job.temporalConsistency) {
-                int before = 0;
-                for (int i = frameIdx - 1; i >= 0 && before < 2; --i) {
-                    if (!generated[static_cast<size_t>(i)].image.empty()) {
-                        neighbors.push_back(i);
-                        ++before;
+                std::vector<net::UploadPart> uploads;
+                uploads.push_back(net::UploadPart{"source_sheet", media::encodePng(spriteInput)});
+                uploads.insert(uploads.end(), staticRefs.begin(), staticRefs.end());
+
+                size_t anchorRefCount = 0;
+                if (job.temporalConsistency && sheetIdx > 0) {
+                    if (!anchorPng.empty()) {
+                        uploads.push_back(net::UploadPart{"anchor_first", anchorPng});
+                        ++anchorRefCount;
+                    }
+                    if (!lastSheetTailPng.empty() && lastSheetTailPng != anchorPng) {
+                        uploads.push_back(net::UploadPart{"anchor_prev", lastSheetTailPng});
+                        ++anchorRefCount;
                     }
                 }
-                std::reverse(neighbors.begin(), neighbors.end());
-                int after = 0;
-                for (int i = frameIdx + 1; i < totalOutFrames && after < 2; ++i) {
-                    if (!generated[static_cast<size_t>(i)].image.empty()) {
-                        neighbors.push_back(i);
-                        ++after;
+
+                SpriteSheetReplacePromptSpec spSpec;
+                spSpec.cols = layout.cols;
+                spSpec.rows = layout.rows;
+                spSpec.activeCells = layout.activeCells;
+                spSpec.sheetIndex = sheetIdx;
+                spSpec.totalSheets = totalSheets;
+                spSpec.styleCount = job.stylePaths.size();
+                spSpec.anchorRefCount = anchorRefCount;
+                spSpec.preserveText = job.preserveText;
+                spSpec.userInstruction = job.instruction;
+                std::string promptText = buildSpriteSheetReplacePrompt(spSpec);
+
+                nlohmann::json hookCtx{
+                    {"mode", "replace_sprite_sheet"},
+                    {"source", base::wideToUtf8(job.sourcePath.wstring())},
+                    {"character", base::wideToUtf8(job.characterPath.wstring())},
+                    {"output", base::wideToUtf8(destOutput.wstring())},
+                    {"sheet_index", sheetIdx},
+                    {"sheet_count", totalSheets},
+                    {"cell_count", sheetCellCount},
+                    {"copy_index", copyIndex},
+                    {"instruction", job.instruction}
+                };
+                if (plugins) {
+                    promptText = plugins->transformPrompt(hookCtx, std::move(promptText));
+                }
+
+                net::ProviderConfig sheetProvider = job.provider;
+                sheetProvider.size = media::resolveAutoSizeForAspect(
+                    job.provider.size, layout.canvasWidth, layout.canvasHeight, isLocal);
+
+                if (report) {
+                    report(ReplaceProgress{
+                        completedCount, uniqueCount, copyIndex, job.copyCount, slotStart, -1,
+                        "拼图合并模式：正在一次转换第 " + std::to_string(sheetIdx + 1) + " / " +
+                        std::to_string(totalSheets) + " 页（" + std::to_string(layout.cols) + "x" +
+                        std::to_string(layout.rows) + " 共 " + std::to_string(sheetCellCount) + " 帧）…",
+                        nullptr});
+                }
+
+                media::Image sheetOut = apiClient.editImage(
+                    sheetProvider,
+                    promptText,
+                    uploads,
+                    cancel,
+                    [&](const media::Image& partialImg, int partialIdx) {
+                        cancel.verify();
+                        if (report) {
+                            report(ReplaceProgress{
+                                completedCount, uniqueCount, copyIndex, job.copyCount, slotStart, partialIdx,
+                                "收到精灵图流式局部预览 " + std::to_string(partialIdx + 1),
+                                std::make_shared<media::Image>(media::limitImageEdge(partialImg, 1024))
+                            });
+                        }
+                    });
+
+                cancel.verify();
+                auto sliced = media::sliceSpriteSheet(sheetOut, layout, refOrigImg.width, refOrigImg.height);
+                for (int k = 0; k < sheetCellCount; ++k) {
+                    int u = slotStart + k;
+                    uniqueResults[static_cast<size_t>(u)] = std::move(sliced[static_cast<size_t>(k)]);
+                    if (job.allowResume) {
+                        int logicalIdx = dedupPlan.uniqueIndices[static_cast<size_t>(u)];
+                        std::wostringstream frameFile;
+                        frameFile << L"frame_" << std::setw(5) << std::setfill(L'0') << logicalIdx << L".png";
+                        media::savePngFile(cacheDir / frameFile.str(), uniqueResults[static_cast<size_t>(u)]);
+                    }
+                }
+            } else if (report) {
+                report(ReplaceProgress{
+                    completedCount, uniqueCount, copyIndex, job.copyCount, slotStart, -1,
+                    "已恢复精灵图第 " + std::to_string(sheetIdx + 1) + " 页断点缓存", nullptr
+                });
+            }
+
+            if (sheetIdx == 0 && !uniqueResults[0].empty()) {
+                anchorPng = media::encodePng(media::limitImageEdge(uniqueResults[0], 1024));
+            }
+            if (slotEnd > slotStart && !uniqueResults[static_cast<size_t>(slotEnd - 1)].empty()) {
+                lastSheetTailPng = media::encodePng(media::limitImageEdge(uniqueResults[static_cast<size_t>(slotEnd - 1)], 1024));
+            }
+            completedCount += sheetCellCount;
+            if (report) {
+                report(ReplaceProgress{
+                    completedCount, uniqueCount, copyIndex, job.copyCount, slotEnd - 1, -1,
+                    "已完成精灵图切分 " + std::to_string(completedCount) + " / " + std::to_string(uniqueCount) + " 关键帧",
+                    std::make_shared<media::Image>(media::limitImageEdge(uniqueResults[static_cast<size_t>(slotEnd - 1)], 1024))
+                });
+            }
+        }
+    } else {
+        std::vector<int> schedule = computeMidpointFrameSchedule(
+            uniqueCount, sourceAnim.animated && job.temporalConsistency);
+        if (sourceAnim.animated && job.temporalConsistency && uniqueCount > 2 && report) {
+            report(ReplaceProgress{0, uniqueCount, copyIndex, job.copyCount, -1, -1,
+                                   "多帧连贯模式：优先生成首尾与关键帧，再插值中间帧", nullptr});
+        }
+
+        for (int uniqueSlot : schedule) {
+            cancel.verify();
+            int frameIdx = dedupPlan.uniqueIndices[static_cast<size_t>(uniqueSlot)];
+            int srcIdx = frameIdx * stride;
+            const auto& origFrameImg = sourceAnim.frames[static_cast<size_t>(srcIdx)].image;
+
+            std::wostringstream frameFile;
+            frameFile << L"frame_" << std::setw(5) << std::setfill(L'0') << frameIdx << L".png";
+            fs::path cachedFramePath = cacheDir / frameFile.str();
+
+            media::Image frameResult;
+            if (job.allowResume) {
+                std::error_code ec;
+                if (fs::exists(cachedFramePath, ec)) {
+                    try {
+                        media::Image cached = media::decodeFirstFrame(cachedFramePath);
+                        if (!cached.empty() &&
+                            (!sourceAnim.animated || (cached.width == origFrameImg.width && cached.height == origFrameImg.height))) {
+                            frameResult = std::move(cached);
+                        }
+                    } catch (...) {
+                        frameResult = {};
+                    }
+                }
+            }
+
+            if (frameResult.empty()) {
+                std::vector<net::UploadPart> uploads;
+                uploads.push_back(net::UploadPart{"source", media::encodePng(preparedInputs[static_cast<size_t>(frameIdx)].image)});
+                uploads.insert(uploads.end(), staticRefs.begin(), staticRefs.end());
+
+                bool useAnchor = sourceAnim.animated && job.temporalConsistency && !anchorPng.empty() && uniqueSlot != 0;
+                std::vector<int> neighbors;
+                if (sourceAnim.animated && job.temporalConsistency) {
+                    int before = 0;
+                    for (int i = uniqueSlot - 1; i >= 0 && before < 2; --i) {
+                        if (!uniqueResults[static_cast<size_t>(i)].empty()) {
+                            neighbors.push_back(i);
+                            ++before;
+                        }
+                    }
+                    std::reverse(neighbors.begin(), neighbors.end());
+                    int after = 0;
+                    for (int i = uniqueSlot + 1; i < uniqueCount && after < 2; ++i) {
+                        if (!uniqueResults[static_cast<size_t>(i)].empty()) {
+                            neighbors.push_back(i);
+                            ++after;
+                        }
+                    }
+                    if (useAnchor) {
+                        std::erase(neighbors, 0);
+                    }
+                    for (int nbIdx : neighbors) {
+                        uploads.push_back(net::UploadPart{
+                            "temporal",
+                            media::encodePng(media::limitImageEdge(uniqueResults[static_cast<size_t>(nbIdx)], 1024))
+                        });
                     }
                 }
                 if (useAnchor) {
-                    std::erase(neighbors, 0);
+                    uploads.push_back(net::UploadPart{"anchor", anchorPng});
                 }
-                for (int nbIdx : neighbors) {
-                    uploads.push_back(net::UploadPart{
-                        "temporal",
-                        media::encodePng(media::limitImageEdge(generated[static_cast<size_t>(nbIdx)].image, 1024))
+
+                ReplacePromptSpec pSpec;
+                pSpec.styleCount = job.stylePaths.size();
+                pSpec.preserveText = job.preserveText;
+                pSpec.animated = sourceAnim.animated;
+                pSpec.frameIndex = uniqueSlot;
+                pSpec.totalFrames = uniqueCount;
+                pSpec.hasFirstFrameAnchor = useAnchor;
+                pSpec.temporalNeighbors = neighbors;
+                pSpec.userInstruction = job.instruction;
+                std::string promptText = buildCharacterReplacePrompt(pSpec);
+
+                nlohmann::json hookCtx{
+                    {"mode", "replace"},
+                    {"source", base::wideToUtf8(job.sourcePath.wstring())},
+                    {"character", base::wideToUtf8(job.characterPath.wstring())},
+                    {"output", base::wideToUtf8(destOutput.wstring())},
+                    {"frame_index", frameIdx},
+                    {"frame_count", totalOutFrames},
+                    {"copy_index", copyIndex},
+                    {"instruction", job.instruction}
+                };
+                if (plugins) {
+                    promptText = plugins->transformPrompt(hookCtx, std::move(promptText));
+                }
+
+                if (report) {
+                    std::string statusMsg = sourceAnim.animated
+                        ? ("正在生成第 " + std::to_string(uniqueSlot + 1) + " / " + std::to_string(uniqueCount) + " 关键帧…")
+                        : "正在发送图像生成请求…";
+                    report(ReplaceProgress{completedCount, uniqueCount, copyIndex, job.copyCount, frameIdx, -1, statusMsg, nullptr});
+                }
+
+                frameResult = apiClient.editImage(
+                    effectiveProvider,
+                    promptText,
+                    uploads,
+                    cancel,
+                    [&](const media::Image& partialImg, int partialIdx) {
+                        cancel.verify();
+                        if (report) {
+                            report(ReplaceProgress{
+                                completedCount,
+                                uniqueCount,
+                                copyIndex,
+                                job.copyCount,
+                                frameIdx,
+                                partialIdx,
+                                "收到流式局部预览 " + std::to_string(partialIdx + 1),
+                                std::make_shared<media::Image>(media::limitImageEdge(partialImg, 1024))
+                            });
+                        }
                     });
+
+                cancel.verify();
+                // Animated GIFs require uniform frame dimensions; use proportional fit (NEVER non-proportional stretch!).
+                // Static single images preserve the model's true proportions and native resolution without distortion.
+                if (sourceAnim.animated) {
+                    frameResult = media::fitImageToSizeProportional(frameResult, origFrameImg.width, origFrameImg.height);
                 }
-            }
-            if (useAnchor) {
-                uploads.push_back(net::UploadPart{"anchor", anchorPng});
+                if (job.allowResume) {
+                    media::savePngFile(cachedFramePath, frameResult);
+                }
+            } else if (report) {
+                report(ReplaceProgress{
+                    completedCount, uniqueCount, copyIndex, job.copyCount, frameIdx, -1,
+                    "已恢复断点缓存帧 " + std::to_string(frameIdx + 1), nullptr
+                });
             }
 
-            ReplacePromptSpec pSpec;
-            pSpec.styleCount = job.stylePaths.size();
-            pSpec.preserveText = job.preserveText;
-            pSpec.animated = sourceAnim.animated;
-            pSpec.frameIndex = frameIdx;
-            pSpec.totalFrames = totalOutFrames;
-            pSpec.hasFirstFrameAnchor = useAnchor;
-            pSpec.temporalNeighbors = neighbors;
-            pSpec.userInstruction = job.instruction;
-            std::string promptText = buildCharacterReplacePrompt(pSpec);
-
-            nlohmann::json hookCtx{
-                {"mode", "replace"},
-                {"source", base::wideToUtf8(job.sourcePath.wstring())},
-                {"character", base::wideToUtf8(job.characterPath.wstring())},
-                {"output", base::wideToUtf8(destOutput.wstring())},
-                {"frame_index", frameIdx},
-                {"frame_count", totalOutFrames},
-                {"copy_index", copyIndex},
-                {"instruction", job.instruction}
-            };
-            if (plugins) {
-                promptText = plugins->transformPrompt(hookCtx, std::move(promptText));
+            if (uniqueSlot == 0 && sourceAnim.animated && job.temporalConsistency) {
+                anchorPng = media::encodePng(media::limitImageEdge(frameResult, 1024));
             }
+            uniqueResults[static_cast<size_t>(uniqueSlot)] = std::move(frameResult);
+            ++completedCount;
 
             if (report) {
-                std::string statusMsg = sourceAnim.animated
-                    ? ("正在生成第 " + std::to_string(frameIdx + 1) + " / " + std::to_string(totalOutFrames) + " 帧…")
-                    : "正在发送图像生成请求…";
-                report(ReplaceProgress{completedCount, totalOutFrames, copyIndex, job.copyCount, frameIdx, -1, statusMsg, nullptr});
-            }
-
-            frameResult = apiClient.editImage(
-                effectiveProvider,
-                promptText,
-                uploads,
-                cancel,
-                [&](const media::Image& partialImg, int partialIdx) {
-                    cancel.verify();
-                    if (report) {
-                        report(ReplaceProgress{
-                            completedCount,
-                            totalOutFrames,
-                            copyIndex,
-                            job.copyCount,
-                            frameIdx,
-                            partialIdx,
-                            "收到流式局部预览 " + std::to_string(partialIdx + 1),
-                            std::make_shared<media::Image>(media::limitImageEdge(partialImg, 1024))
-                        });
-                    }
+                report(ReplaceProgress{
+                    completedCount,
+                    uniqueCount,
+                    copyIndex,
+                    job.copyCount,
+                    frameIdx,
+                    -1,
+                    sourceAnim.animated
+                        ? ("已完成 " + std::to_string(completedCount) + " / " + std::to_string(uniqueCount) + " 关键帧")
+                        : "图像生成完成",
+                    std::make_shared<media::Image>(media::limitImageEdge(uniqueResults[static_cast<size_t>(uniqueSlot)], 1024))
                 });
-
-            cancel.verify();
-            // Animated GIFs require uniform frame dimensions; use proportional fit (NEVER non-proportional stretch!).
-            // Static single images preserve the model's true proportions and native resolution without distortion.
-            if (sourceAnim.animated) {
-                frameResult = media::fitImageToSizeProportional(frameResult, origFrameImg.width, origFrameImg.height);
             }
-            if (job.allowResume) {
-                media::savePngFile(cachedFramePath, frameResult);
-            }
-        } else if (report) {
-            report(ReplaceProgress{
-                completedCount, totalOutFrames, copyIndex, job.copyCount, frameIdx, -1,
-                "已恢复断点缓存帧 " + std::to_string(frameIdx + 1), nullptr
-            });
         }
+    }
 
-        if (frameIdx == 0 && sourceAnim.animated && job.temporalConsistency) {
-            anchorPng = media::encodePng(media::limitImageEdge(frameResult, 1024));
-        }
-
+    // Reconstruct full frame timeline by mapping each logical frame to its converted unique keyframe
+    std::vector<media::Frame> generated(static_cast<size_t>(totalOutFrames));
+    for (int fIdx = 0; fIdx < totalOutFrames; ++fIdx) {
+        int srcIdx = fIdx * stride;
         uint64_t mergedDelay = 0;
         for (int s = srcIdx; s < std::min(srcIdx + stride, srcFrameCount); ++s) {
             mergedDelay += sourceAnim.frames[static_cast<size_t>(s)].delayMs;
@@ -298,23 +505,11 @@ void runSingleReplaceCopy(
         if (mergedDelay > std::numeric_limits<uint32_t>::max()) {
             throw Error("动画帧延迟时长溢出");
         }
-        generated[static_cast<size_t>(frameIdx)] = media::Frame{std::move(frameResult), static_cast<uint32_t>(mergedDelay)};
-        ++completedCount;
-
-        if (report) {
-            report(ReplaceProgress{
-                completedCount,
-                totalOutFrames,
-                copyIndex,
-                job.copyCount,
-                frameIdx,
-                -1,
-                sourceAnim.animated
-                    ? ("已完成 " + std::to_string(completedCount) + " / " + std::to_string(totalOutFrames) + " 帧")
-                    : "图像生成完成",
-                std::make_shared<media::Image>(media::limitImageEdge(generated[static_cast<size_t>(frameIdx)].image, 1024))
-            });
-        }
+        int slot = dedupPlan.frameToUniqueSlot[static_cast<size_t>(fIdx)];
+        generated[static_cast<size_t>(fIdx)] = media::Frame{
+            uniqueResults[static_cast<size_t>(slot)],
+            static_cast<uint32_t>(mergedDelay)
+        };
     }
 
     cancel.verify();

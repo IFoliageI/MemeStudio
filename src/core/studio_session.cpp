@@ -492,6 +492,9 @@ void StudioSession::startReplaceJob(const fs::path& outputTarget, std::string ov
         baseTask.temporalConsistency = settings_.temporalConsistency;
         baseTask.preserveText = settings_.preserveText;
         baseTask.allowResume = settings_.allowResume;
+        baseTask.gifSpriteSheet = settings_.gifSpriteSheet;
+        baseTask.gifSheetMaxCells = settings_.gifSheetMaxCells;
+        baseTask.gifDedupFrames = settings_.gifDedupFrames;
     }
     baseTask.provider = effectiveProvider();
 

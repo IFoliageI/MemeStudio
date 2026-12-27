@@ -40,13 +40,15 @@ void printHelp() {
         "                            [--output <path>] [--prompt <text>] [--style <path>]\n"
         "                            [--base-url <url>] [--api-key <key>] [--model <id>]\n"
         "                            [--count <1..10>] [--stride <n>] [--max-frames <n>]\n"
+        "                            [--sprite-sheet] [--sheet-cells <2..16>] [--no-dedup]\n"
         "                            [--stream] [--no-resume] [--plugin <id>] [--plugin-dir <dir>]\n"
         "  MemeStudio-cli draw       --prompt <text> --output <path.png> [--style <path>] [--count <1..10>]\n"
         "                            [--quality <auto|low|medium|high>] [--size <auto|WxH>] [--stream]\n"
         "                            [--config <file>] [--base-url <url>] [--api-key <key>] [--model <id>]\n"
         "  MemeStudio-cli retouch    --source <path> --output <path> --prompt <text>\n"
         "                            [--mode <prompt|region>] [--region <x,y,w,h>] [--style <path>]\n"
-        "                            [--count <1..10>] [--no-preserve-text] [--stream]\n"
+        "                            [--count <1..10>] [--sprite-sheet] [--sheet-cells <2..16>] [--no-dedup]\n"
+        "                            [--no-preserve-text] [--stream]\n"
         "                            [--config <file>] [--base-url <url>] [--api-key <key>] [--model <id>]\n"
         "  MemeStudio-cli inspect    --source <path> | <path>\n"
         "  MemeStudio-cli models     [--config <file>] [--base-url <url>] [--api-key <key>]\n"
@@ -228,6 +230,10 @@ int wmain(int argc, wchar_t** argv) {
                 else if (a == "--size" && i + 1 < args.size()) over["size"] = args[++i];
                 else if (a == "--stream") over["stream"] = true;
                 else if (a == "--no-stream") over["stream"] = false;
+                else if (a == "--sprite-sheet") over["sprite_sheet"] = true;
+                else if (a == "--no-sprite-sheet") over["sprite_sheet"] = false;
+                else if (a == "--sheet-cells" && i + 1 < args.size()) over["sheet_cells"] = std::stoi(args[++i]);
+                else if (a == "--no-dedup") over["dedup_frames"] = false;
                 else if (a == "--plugin" && i + 1 < args.size()) pluginIds.push_back(args[++i]);
                 else if (a == "--plugin-dir" && i + 1 < args.size()) pluginDir = meme::base::utf8ToWideStrict(args[++i]);
                 else throw meme::Error("未识别的 draw 选项：" + a);
@@ -315,6 +321,12 @@ int wmain(int argc, wchar_t** argv) {
             retCfg.stylePaths = styles.empty() ? baseCfg.stylePaths : styles;
             retCfg.copyCount = count;
             retCfg.preserveText = preserveText;
+            retCfg.frameStride = baseCfg.frameStride;
+            retCfg.maxFrames = baseCfg.maxFrames;
+            retCfg.temporalConsistency = baseCfg.temporalConsistency;
+            retCfg.gifSpriteSheet = baseCfg.gifSpriteSheet;
+            retCfg.gifSheetMaxCells = baseCfg.gifSheetMaxCells;
+            retCfg.gifDedupFrames = baseCfg.gifDedupFrames;
 
             for (const auto& pid : pluginIds) baseCfg.enabledPlugins.push_back(pid);
             meme::net::WinHttpPool pool;
@@ -365,6 +377,10 @@ int wmain(int argc, wchar_t** argv) {
                 else if (a == "--no-resume") cliOverrides["resume"] = false;
                 else if (a == "--no-consistency") cliOverrides["consistency"] = false;
                 else if (a == "--no-preserve-text") cliOverrides["preserve_text"] = false;
+                else if (a == "--sprite-sheet") cliOverrides["sprite_sheet"] = true;
+                else if (a == "--no-sprite-sheet") cliOverrides["sprite_sheet"] = false;
+                else if (a == "--sheet-cells" && i + 1 < args.size()) cliOverrides["sheet_cells"] = std::stoi(args[++i]);
+                else if (a == "--no-dedup") cliOverrides["dedup_frames"] = false;
                 else if ((a == "--plugin" || a == "--load") && i + 1 < args.size()) pluginOverrides.push_back(args[++i]);
                 else if (a == "--plugin-dir" && i + 1 < args.size()) cliOverrides["plugin_directory"] = args[++i];
                 else throw meme::Error("未识别的选项：" + a);
@@ -399,6 +415,9 @@ int wmain(int argc, wchar_t** argv) {
                 if (cliOverrides.contains("resume")) taskCfg.allowResume = overCfg.allowResume;
                 if (cliOverrides.contains("consistency")) taskCfg.temporalConsistency = overCfg.temporalConsistency;
                 if (cliOverrides.contains("preserve_text")) taskCfg.preserveText = overCfg.preserveText;
+                if (cliOverrides.contains("sprite_sheet")) taskCfg.gifSpriteSheet = overCfg.gifSpriteSheet;
+                if (cliOverrides.contains("sheet_cells")) taskCfg.gifSheetMaxCells = overCfg.gifSheetMaxCells;
+                if (cliOverrides.contains("dedup_frames")) taskCfg.gifDedupFrames = overCfg.gifDedupFrames;
             }
             if (!styleOverrides.empty()) {
                 taskCfg.stylePaths.clear();

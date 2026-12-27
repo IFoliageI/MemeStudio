@@ -363,6 +363,9 @@ struct RetouchWorkbenchState {
                     task.maxFrames = appSt.maxFrames;
                     task.temporalConsistency = appSt.temporalConsistency;
                     task.preserveText = uikit::isChecked(st->keepTextCheck);
+                    task.gifSpriteSheet = appSt.gifSpriteSheet;
+                    task.gifSheetMaxCells = appSt.gifSheetMaxCells;
+                    task.gifDedupFrames = appSt.gifDedupFrames;
 
                     if (task.sourcePath.empty()) throw Error("请先选择待修图的底图素材");
                     if (task.instruction.empty()) throw Error("请输入修图提示词指令");

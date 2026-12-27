@@ -85,6 +85,66 @@ std::string buildCharacterReplacePrompt(const ReplacePromptSpec& spec) {
     return prompt;
 }
 
+std::string buildSpriteSheetReplacePrompt(const SpriteSheetReplacePromptSpec& spec) {
+    const uint32_t totalSlots = spec.cols * spec.rows;
+    std::string prompt =
+        "Edit image 1, which is a " + std::to_string(spec.cols) + "x" + std::to_string(spec.rows) +
+        " animation sprite-sheet grid containing " + std::to_string(spec.activeCells) +
+        " sequential animation frames (ordered left-to-right, top-to-bottom). "
+        "Replace the main character inside EVERY active cell with the character shown in image 2 (the identity reference). "
+        "CRITICAL LAYOUT RULE: preserve the exact " + std::to_string(spec.cols) + "x" + std::to_string(spec.rows) +
+        " grid structure, cell positions, cell aspect ratios, and neutral gray divider gutters identically without shifting, merging, or omitting any cell. ";
+    if (spec.activeCells < totalSlots) {
+        prompt += "Keep the remaining " + std::to_string(totalSlots - spec.activeCells) +
+                  " trailing empty cell(s) completely blank light gray. ";
+    }
+    prompt +=
+        "CRITICAL CONSISTENCY RULE: draw ALL cells in the EXACT same art style, line thickness, color palette, shading, "
+        "character proportions, outfit details, and lighting so they play smoothly as one seamless animation. "
+        "For each individual cell, faithfully preserve that cell's unique pose, facial expression, motion offset, props, and background. ";
+
+    size_t nextIdx = 3;
+    if (spec.styleCount == 1) {
+        prompt += "Image " + std::to_string(nextIdx) +
+                  " is a STYLE reference only: apply its linework and coloring uniformly across all cells. ";
+        nextIdx += 1;
+    } else if (spec.styleCount > 1) {
+        prompt += "Images " + std::to_string(nextIdx) + " through " + std::to_string(nextIdx + spec.styleCount - 1) +
+                  " are STYLE references only: apply their linework and coloring uniformly across all cells. ";
+        nextIdx += spec.styleCount;
+    } else {
+        prompt += "Match the visual style of image 1 uniformly across all cells unless specified otherwise below. ";
+    }
+
+    if (spec.anchorRefCount > 0) {
+        if (spec.anchorRefCount == 1) {
+            prompt += "Image " + std::to_string(nextIdx) +
+                      " is an already redrawn anchor frame from an earlier sheet: strictly match its character appearance, colors, linework, and background lighting across every cell of this sheet. ";
+        } else {
+            prompt += "Images " + std::to_string(nextIdx) + " through " + std::to_string(nextIdx + spec.anchorRefCount - 1) +
+                      " are already redrawn anchor frames from earlier sheets: strictly match their character appearance, colors, linework, and background lighting across every cell of this sheet. ";
+        }
+    }
+
+    if (spec.preserveText) {
+        prompt += "Keep any existing captions or text inside each cell legible and in place. ";
+    } else {
+        prompt += "Remove existing captions and lettering cleanly from every cell. ";
+    }
+
+    if (spec.totalSheets > 1) {
+        prompt += "Sprite sheet " + std::to_string(spec.sheetIndex + 1) + " of " + std::to_string(spec.totalSheets) + ". ";
+    }
+    prompt += "Output the complete " + std::to_string(spec.cols) + "x" + std::to_string(spec.rows) +
+              " grid matching image 1's exact dimensions and aspect ratio with no labels, numbers, or watermarks.";
+
+    std::string trimmedUser = base::trimAscii(spec.userInstruction);
+    if (!trimmedUser.empty()) {
+        prompt += "\nUser instructions:\n" + trimmedUser;
+    }
+    return prompt;
+}
+
 std::string buildMultiSourceComposePrompt(const MultiSourcePromptSpec& spec) {
     const size_t srcCount = spec.sourceRoles.size();
     std::string prompt =
@@ -196,6 +256,47 @@ std::string buildImageRetouchPrompt(const RetouchPromptSpec& spec) {
     }
 
     prompt += "Output the complete full-frame image matching image 1's exact aspect ratio with no watermarks.\n";
+    prompt += "Retouching instruction:\n" + base::trimAscii(spec.userInstruction);
+    return prompt;
+}
+
+std::string buildSpriteSheetRetouchPrompt(const SpriteSheetRetouchPromptSpec& spec) {
+    const uint32_t totalSlots = spec.cols * spec.rows;
+    std::string prompt =
+        "Edit image 1, which is a " + std::to_string(spec.cols) + "x" + std::to_string(spec.rows) +
+        " animation sprite-sheet grid containing " + std::to_string(spec.activeCells) +
+        " sequential animation frames (ordered left-to-right, top-to-bottom). "
+        "Apply the retouching instruction uniformly across EVERY active cell while preserving each cell's unique motion, pose, and framing. "
+        "CRITICAL LAYOUT RULE: preserve the exact " + std::to_string(spec.cols) + "x" + std::to_string(spec.rows) +
+        " grid structure, cell positions, cell aspect ratios, and neutral gray divider gutters identically. ";
+    if (spec.activeCells < totalSlots) {
+        prompt += "Keep the remaining " + std::to_string(totalSlots - spec.activeCells) +
+                  " trailing empty cell(s) completely blank light gray. ";
+    }
+    prompt +=
+        "CRITICAL CONSISTENCY RULE: keep character identity, art style, line thickness, colors, and lighting 100% consistent across every cell so the animation plays smoothly without flicker. ";
+
+    size_t nextIdx = 2;
+    if (spec.styleCount == 1) {
+        prompt += "Image " + std::to_string(nextIdx) + " is a STYLE reference only. ";
+        nextIdx += 1;
+    } else if (spec.styleCount > 1) {
+        prompt += "Images " + std::to_string(nextIdx) + " through " + std::to_string(nextIdx + spec.styleCount - 1) +
+                  " are STYLE references only. ";
+        nextIdx += spec.styleCount;
+    }
+
+    if (spec.anchorRefCount > 0) {
+        prompt += "The final " + std::to_string(spec.anchorRefCount) +
+                  " uploaded image(s) are already retouched anchor frames from earlier sheets for cross-sheet color and detail consistency. ";
+    }
+    if (spec.preserveText) {
+        prompt += "Keep existing captions and text intact unless the instruction explicitly asks to edit them. ";
+    }
+    if (spec.totalSheets > 1) {
+        prompt += "Sprite sheet " + std::to_string(spec.sheetIndex + 1) + " of " + std::to_string(spec.totalSheets) + ". ";
+    }
+    prompt += "Output the complete grid matching image 1's exact aspect ratio with no labels, numbers, or watermarks.\n";
     prompt += "Retouching instruction:\n" + base::trimAscii(spec.userInstruction);
     return prompt;
 }

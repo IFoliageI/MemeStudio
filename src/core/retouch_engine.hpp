@@ -17,6 +17,9 @@ struct RetouchTaskConfig {
     int maxFrames = 0;
     bool temporalConsistency = true;
     bool preserveText = true;
+    bool gifSpriteSheet = false;
+    int gifSheetMaxCells = 9;
+    bool gifDedupFrames = true;
 };
 
 std::vector<fs::path> runImageRetouchJob(

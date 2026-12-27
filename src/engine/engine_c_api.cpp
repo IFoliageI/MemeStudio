@@ -281,6 +281,9 @@ MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_get_settings(
         {"consistency", st.temporalConsistency},
         {"preserve_text", st.preserveText},
         {"allow_resume", st.allowResume},
+        {"gif_sprite_sheet", st.gifSpriteSheet},
+        {"gif_sheet_max_cells", st.gifSheetMaxCells},
+        {"gif_dedup_frames", st.gifDedupFrames},
         {"enabled_plugins", st.enabledPlugins},
         {"signature_policy", static_cast<int>(st.signaturePolicy)}
     };
@@ -311,6 +314,9 @@ MEME_ENGINE_API int32_t MEME_ENGINE_CALL meme_session_update_settings(
         if (j.contains("consistency")) st.temporalConsistency = j["consistency"].get<bool>();
         if (j.contains("preserve_text")) st.preserveText = j["preserve_text"].get<bool>();
         if (j.contains("allow_resume")) st.allowResume = j["allow_resume"].get<bool>();
+        if (j.contains("gif_sprite_sheet")) st.gifSpriteSheet = j["gif_sprite_sheet"].get<bool>();
+        if (j.contains("gif_sheet_max_cells")) st.gifSheetMaxCells = std::clamp(j["gif_sheet_max_cells"].get<int>(), 2, 16);
+        if (j.contains("gif_dedup_frames")) st.gifDedupFrames = j["gif_dedup_frames"].get<bool>();
         session->impl->updateSettings(st, persist_to_disk != 0);
         return 0;
     } catch (const std::exception& e) {

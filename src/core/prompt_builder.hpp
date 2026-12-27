@@ -44,13 +44,39 @@ struct MultiSourcePromptSpec {
     std::string_view userInstruction;
 };
 
+struct SpriteSheetReplacePromptSpec {
+    uint32_t cols = 1;
+    uint32_t rows = 1;
+    size_t activeCells = 1;
+    int sheetIndex = 0;
+    int totalSheets = 1;
+    size_t styleCount = 0;
+    size_t anchorRefCount = 0; // Redrawn anchor frames from earlier sheets for cross-sheet stability
+    bool preserveText = true;
+    std::string_view userInstruction;
+};
+
+struct SpriteSheetRetouchPromptSpec {
+    uint32_t cols = 1;
+    uint32_t rows = 1;
+    size_t activeCells = 1;
+    int sheetIndex = 0;
+    int totalSheets = 1;
+    size_t styleCount = 0;
+    size_t anchorRefCount = 0;
+    bool preserveText = true;
+    std::string_view userInstruction;
+};
+
 // Computes bidirectional midpoint keyframe generation order [0, N-1, mid, ...]
 // so every interpolated interior frame has temporal context from both sides.
 std::vector<int> computeMidpointFrameSchedule(int totalFrames, bool enableConsistency);
 
 std::string buildCharacterReplacePrompt(const ReplacePromptSpec& spec);
+std::string buildSpriteSheetReplacePrompt(const SpriteSheetReplacePromptSpec& spec);
 std::string buildMultiSourceComposePrompt(const MultiSourcePromptSpec& spec);
 std::string buildPromptDrawPrompt(std::string_view userPrompt, size_t styleCount);
 std::string buildImageRetouchPrompt(const RetouchPromptSpec& spec);
+std::string buildSpriteSheetRetouchPrompt(const SpriteSheetRetouchPromptSpec& spec);
 
 } // namespace meme::core
